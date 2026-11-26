@@ -35,6 +35,7 @@ import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
@@ -310,6 +311,9 @@ class YandexMusicActivity : Activity() {
             spotifyView?.visibility = View.VISIBLE
             spotifyView?.onResume()
             spotifyView?.evaluateJavascript("window.spotifyVisible && window.spotifyVisible(true)", null)
+            if (persist) {
+                spotifyView?.post { spotifyView?.requestFocus() }
+            }
         } else {
             spotifyView?.evaluateJavascript("window.spotifyVisible && window.spotifyVisible(false)", null)
             spotifyView?.onPause()
@@ -334,9 +338,14 @@ class YandexMusicActivity : Activity() {
     private fun createSpotifyView(): WebView = WebView(this).apply {
         setBackgroundColor(Color.TRANSPARENT)
         settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = false
+        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        clearCache(true)
         isFocusable = true
+        isFocusableInTouchMode = true
+        webChromeClient = WebChromeClient()
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
@@ -1693,6 +1702,22 @@ class YandexMusicActivity : Activity() {
         passportDialog = dlg
         dlg.show()
         wv.loadUrl(YandexMusicApi.OAUTH_AUTHORIZE_URL)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (selectedProvider == "spotify") {
+            val view = spotifyView
+            if (view != null) {
+                view.evaluateJavascript("window.spotifyGoBack ? window.spotifyGoBack() : false") { result ->
+                    if (result != "true" && !isFinishing && !isDestroyed) {
+                        finish()
+                    }
+                }
+                return
+            }
+        }
+        super.onBackPressed()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

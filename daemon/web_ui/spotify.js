@@ -350,6 +350,11 @@
   window.spotifyTransport = (verb) => playbackCommand({
     action: verb === "toggle" ? (playing && playing.playing ? "pause" : "resume") : verb,
   });
+  window.spotifyGoBack = () => {
+    if (!context) return false;
+    showSection(section);
+    return true;
+  };
 
   function play(item) {
     const isTrack = item.kind === "track" || item.kind === "episode";
@@ -425,7 +430,9 @@
       refresh();
     }
   });
-  buttons("[data-section]").forEach((button) => button.addEventListener("click", () => showSection(button.dataset.section)));
+  buttons("[data-section]").forEach((button) => button.addEventListener("click", () => {
+    showSection(button.dataset.section, button.dataset.section === "search" && tv && !term);
+  }));
   buttons("[data-kind]").forEach((button) => button.addEventListener("click", () => {
     kind = button.dataset.kind;
     buttons("[data-kind]").forEach((option) => {

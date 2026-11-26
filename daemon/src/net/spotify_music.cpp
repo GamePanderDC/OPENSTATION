@@ -99,9 +99,33 @@ std::string random_string() {
     return base64url(bytes, sizeof(bytes));
 }
 
+bool is_json_content_type(std::string_view value) {
+    constexpr std::string_view prefix = "application/json";
+    if (value.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        char c = value[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != prefix[i]) return false;
+    }
+    return value.size() == prefix.size() || value[prefix.size()] == ';' ||
+           value[prefix.size()] == ' ' || value[prefix.size()] == '\t';
+}
+
+bool is_loopback_host(std::string_view host) {
+    return host == "127.0.0.1" || host.rfind("127.0.0.1:", 0) == 0 ||
+           host == "localhost" || host.rfind("localhost:", 0) == 0 ||
+           host == "[::1]" || host.rfind("[::1]:", 0) == 0;
+}
+
 bool safe_post(const HttpRequest& request) {
-    return (request.content_type == "application/json" || request.content_type.rfind("application/json;", 0) == 0) &&
-           (request.origin.empty() || request.origin == "http://" + request.host || request.origin == "https://" + request.host);
+    if (!is_json_content_type(request.content_type)) return false;
+    if (request.origin.empty() ||
+        request.origin == "http://" + request.host ||
+        request.origin == "https://" + request.host) {
+        return true;
+    }
+    // Chromium 66 Android WebView can emit Origin: null for same-origin fetch() on 127.0.0.1.
+    return request.is_loopback && request.origin == "null" && is_loopback_host(request.host);
 }
 
 std::string query(const std::string& raw, std::string_view key) {

@@ -5755,11 +5755,24 @@ int main(int argc, char** argv) {
     };
 
     auto is_safe_json_post = [](const HttpRequest& req) {
-        const bool ct_ok = (req.content_type == "application/json" ||
-                            req.content_type.rfind("application/json;", 0) == 0);
+        auto starts_ci_json = [](std::string_view ct) {
+            constexpr std::string_view p = "application/json";
+            if (ct.size() < p.size()) return false;
+            for (size_t i = 0; i < p.size(); ++i) {
+                char c = ct[i];
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                if (c != p[i]) return false;
+            }
+            return ct.size() == p.size() || ct[p.size()] == ';' || ct[p.size()] == ' ' || ct[p.size()] == '\t';
+        };
+        const bool ct_ok = starts_ci_json(req.content_type);
+        const bool loopback_host = (req.host == "127.0.0.1" || req.host.rfind("127.0.0.1:", 0) == 0 ||
+                                    req.host == "localhost" || req.host.rfind("localhost:", 0) == 0 ||
+                                    req.host == "[::1]" || req.host.rfind("[::1]:", 0) == 0);
         const bool origin_ok = req.origin.empty() ||
                                req.origin == ("http://" + req.host) ||
-                               req.origin == ("https://" + req.host);
+                               req.origin == ("https://" + req.host) ||
+                               (req.is_loopback && req.origin == "null" && loopback_host);
         return ct_ok && origin_ok;
     };
 
