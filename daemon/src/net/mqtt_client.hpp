@@ -11,6 +11,16 @@
 
 namespace openstation {
 
+struct MqttExtraState {
+    int tweeters_vol = 169;
+    std::string eq_preset = "balanced";
+    bool night_mode = false;
+    std::string now_playing = "Ожидание";
+    std::string media_state = "idle";
+    std::string media_source = "idle";
+    std::string active_timer = "нет";
+};
+
 class MqttClient {
 public:
     using CommandCallback = std::function<void(const std::string& topic_suffix, const std::string& payload)>;
@@ -25,7 +35,8 @@ public:
     void publish_state(const std::string& ring_mode, bool ring_on, int brightness,
                        const std::string& hex_color, bool mic_muted,
                        int woofer_vol, const std::string& route,
-                       double lux, double temp_c, bool jack_plugged);
+                       double lux, double temp_c, bool jack_plugged,
+                       const MqttExtraState& extra = MqttExtraState{});
 
     bool is_connected() const { return connected_.load(); }
     bool publish(const std::string& topic, const std::string& payload, bool retain = false);

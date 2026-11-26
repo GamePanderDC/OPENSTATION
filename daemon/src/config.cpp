@@ -196,6 +196,22 @@ void DaemonConfig::sanitize_and_validate() {
     audio.bass_boost = std::clamp(audio.bass_boost, 0, 100);
 
     if (location.city.size() > 128) location.city.resize(128);
+    {
+        auto clean_tz = [](std::string& tz) {
+            std::string out;
+            out.reserve(std::min<size_t>(tz.size(), 64));
+            for (char c : tz) {
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-' || c == '+') {
+                    out.push_back(c);
+                    if (out.size() >= 64) break;
+                }
+            }
+            tz = std::move(out);
+        };
+        clean_tz(location.timezone);
+        clean_tz(location.resolved_timezone);
+    }
     if (location.resolved_city.size() > 128) location.resolved_city.resize(128);
     if (location.resolved_country.size() > 128) location.resolved_country.resize(128);
     if (!std::isfinite(location.lat)) location.lat = 0.0;
@@ -327,13 +343,32 @@ void DaemonConfig::sanitize_and_validate() {
             snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
             a.time = buf;
             utf8_truncate(a.label, 64);
-            if (!is_one_of(a.sound, {"wave", "calm", "chime"})) a.sound = "chime";
+            if (!is_one_of(a.sound, {"wave", "calm", "chime", "spotify"})) a.sound = "chime";
             bool dup = std::any_of(clean.begin(), clean.end(), [&](const AlarmEntry& c) { return c.id == a.id; });
             if (a.id <= 0 || dup) a.id = ++max_id;
             clean.push_back(std::move(a));
             if (clean.size() >= 20) break;
         }
         alarms = std::move(clean);
+    }
+
+    night_mode.start_hour = std::clamp(night_mode.start_hour, 0, 23);
+    night_mode.end_hour = std::clamp(night_mode.end_hour, 0, 23);
+    night_mode.assistant_volume_cap = std::clamp(night_mode.assistant_volume_cap, 10, 100);
+
+    {
+        std::string clean_pin;
+        clean_pin.reserve(std::min<size_t>(security.access_pin.size(), 64));
+        for (unsigned char uc : security.access_pin) {
+            if (uc > 0x20 && uc < 0x7F) {
+                clean_pin.push_back(static_cast<char>(uc));
+                if (clean_pin.size() >= 64) break;
+            }
+        }
+        security.access_pin = std::move(clean_pin);
+        if (security.access_pin.size() < 4) {
+            security.auth_enabled = false;
+        }
     }
 
     {
@@ -449,6 +484,8 @@ json::Value DaemonConfig::to_json() const {
     Value loc = Value::make_obj();
     loc["autoDetect"] = Value::make_bool(location.auto_detect);
     loc["city"] = Value::make_str(location.city);
+    loc["timezone"] = Value::make_str(location.timezone);
+    loc["resolvedTimezone"] = Value::make_str(location.resolved_timezone);
     loc["lat"] = Value::make_num(location.lat);
     loc["lon"] = Value::make_num(location.lon);
     loc["resolvedCity"] = Value::make_str(location.resolved_city);
@@ -539,9 +576,25 @@ json::Value DaemonConfig::to_json() const {
         o["label"] = Value::make_str(a.label);
         o["enabled"] = Value::make_bool(a.enabled);
         o["sound"] = Value::make_str(a.sound);
+        o["fadeIn"] = Value::make_bool(a.fade_in);
+        o["morningBriefing"] = Value::make_bool(a.morning_briefing);
         al.push(std::move(o));
     }
     root["alarms"] = std::move(al);
+
+    Value nm = Value::make_obj();
+    nm["enabled"] = Value::make_bool(night_mode.enabled);
+    nm["startHour"] = Value::make_int(night_mode.start_hour);
+    nm["endHour"] = Value::make_int(night_mode.end_hour);
+    nm["assistantVolumeCap"] = Value::make_int(night_mode.assistant_volume_cap);
+    nm["dimLeds"] = Value::make_bool(night_mode.dim_leds);
+    nm["quietWakeWord"] = Value::make_bool(night_mode.quiet_wake_word);
+    root["nightMode"] = std::move(nm);
+
+    Value sec = Value::make_obj();
+    sec["authEnabled"] = Value::make_bool(security.auth_enabled);
+    sec["accessPin"] = Value::make_str(security.access_pin);
+    root["security"] = std::move(sec);
 
     Value ha = Value::make_obj();
     ha["url"] = Value::make_str(home_assistant.url);
@@ -652,6 +705,8 @@ void DaemonConfig::from_json(const json::Value& v) {
     if (auto* loc = v.get("location"); loc && loc->is_obj()) {
         if (auto* x = loc->get("autoDetect"); x && x->is_bool()) location.auto_detect = x->as_bool();
         if (auto* x = loc->get("city"); x && x->is_str()) location.city = x->as_str();
+        if (auto* x = loc->get("timezone"); x && x->is_str()) location.timezone = x->as_str();
+        if (auto* x = loc->get("resolvedTimezone"); x && x->is_str()) location.resolved_timezone = x->as_str();
         if (auto* x = loc->get("lat"); x && x->is_num()) location.lat = x->as_double();
         if (auto* x = loc->get("lon"); x && x->is_num()) location.lon = x->as_double();
         if (auto* x = loc->get("resolvedCity"); x && x->is_str()) location.resolved_city = x->as_str();
@@ -751,8 +806,29 @@ void DaemonConfig::from_json(const json::Value& v) {
                 if (auto* x = item.get("label"); x && x->is_str()) a.label = x->as_str();
                 if (auto* x = item.get("enabled"); x && x->is_bool()) a.enabled = x->as_bool();
                 if (auto* x = item.get("sound"); x && x->is_str()) a.sound = x->as_str();
+                if (auto* x = item.get("fadeIn"); x && x->is_bool()) a.fade_in = x->as_bool();
+                if (auto* x = item.get("morningBriefing"); x && x->is_bool()) a.morning_briefing = x->as_bool();
             }
             alarms.push_back(std::move(a));
+        }
+    }
+
+    if (auto* nm = v.get("nightMode"); nm && nm->is_obj()) {
+        if (auto* x = nm->get("enabled"); x && x->is_bool()) night_mode.enabled = x->as_bool();
+        if (auto* x = nm->get("startHour"); x && x->is_num()) night_mode.start_hour = x->as_int();
+        if (auto* x = nm->get("endHour"); x && x->is_num()) night_mode.end_hour = x->as_int();
+        if (auto* x = nm->get("assistantVolumeCap"); x && x->is_num()) night_mode.assistant_volume_cap = x->as_int();
+        if (auto* x = nm->get("dimLeds"); x && x->is_bool()) night_mode.dim_leds = x->as_bool();
+        if (auto* x = nm->get("quietWakeWord"); x && x->is_bool()) night_mode.quiet_wake_word = x->as_bool();
+    }
+
+    if (auto* sec = v.get("security"); sec && sec->is_obj()) {
+        if (auto* x = sec->get("authEnabled"); x && x->is_bool()) security.auth_enabled = x->as_bool();
+        if (auto* clr = sec->get("clearPin"); clr && clr->is_bool() && clr->as_bool()) {
+            security.access_pin.clear();
+            security.auth_enabled = false;
+        } else if (auto* x = sec->get("accessPin"); x && x->is_str() && !x->as_str().empty()) {
+            security.access_pin = x->as_str();
         }
     }
 

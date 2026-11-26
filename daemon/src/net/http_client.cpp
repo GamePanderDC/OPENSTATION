@@ -20,9 +20,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -349,6 +351,162 @@ bool decode_chunked(const std::string& raw, std::string& out, size_t max_bytes, 
     return false;
 }
 
+bool is_chunked_complete(const std::string& raw) {
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t line_end = raw.find("\r\n", pos);
+        if (line_end == std::string::npos) return false;
+        std::string sz_line = raw.substr(pos, line_end - pos);
+        size_t semi = sz_line.find(';');
+        if (semi != std::string::npos) sz_line.resize(semi);
+        sz_line = trim_ws(sz_line);
+        if (sz_line.empty()) return false;
+        char* endp = nullptr;
+        unsigned long long chunk_len = std::strtoull(sz_line.c_str(), &endp, 16);
+        if (endp == sz_line.c_str()) return false;
+        pos = line_end + 2;
+        if (chunk_len == 0) {
+            return (pos + 2 <= raw.size() && raw[pos] == '\r' && raw[pos + 1] == '\n') ||
+                   (raw.find("\r\n\r\n", pos - 2) != std::string::npos);
+        }
+        if (chunk_len > raw.size() - pos) return false;
+        pos += static_cast<size_t>(chunk_len);
+        if (pos + 2 <= raw.size() && raw[pos] == '\r' && raw[pos + 1] == '\n') {
+            pos += 2;
+        } else if (pos + 1 <= raw.size() && raw[pos] == '\n') {
+            pos += 1;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+struct PooledConn {
+    std::string key;
+    int fd = -1;
+    bool use_tls = false;
+    bool tls_init = false;
+    BioCtx bio{};
+    mbedtls_ssl_context ssl{};
+    mbedtls_ssl_config conf{};
+    mbedtls_ctr_drbg_context drbg{};
+    mbedtls_entropy_context entropy{};
+    std::chrono::steady_clock::time_point last_used{};
+
+    ~PooledConn() {
+        bio.abort_req = nullptr;
+        if (tls_init) {
+            mbedtls_ssl_free(&ssl);
+            mbedtls_ssl_config_free(&conf);
+            mbedtls_ctr_drbg_free(&drbg);
+            mbedtls_entropy_free(&entropy);
+            tls_init = false;
+        }
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+};
+
+struct CachedTlsSession {
+    std::string key;
+    mbedtls_ssl_session sess{};
+    bool valid = false;
+    std::chrono::steady_clock::time_point saved_at{};
+    CachedTlsSession() { mbedtls_ssl_session_init(&sess); }
+    ~CachedTlsSession() { mbedtls_ssl_session_free(&sess); }
+    CachedTlsSession(const CachedTlsSession&) = delete;
+    CachedTlsSession& operator=(const CachedTlsSession&) = delete;
+};
+
+class HttpConnPool {
+public:
+    std::unique_ptr<PooledConn> acquire(const std::string& key) {
+        auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = conns_.begin(); it != conns_.end();) {
+            auto age = std::chrono::duration_cast<std::chrono::seconds>(now - (*it)->last_used).count();
+            if (age > 45 || (*it)->fd < 0) {
+                it = conns_.erase(it);
+                continue;
+            }
+            if ((*it)->key == key) {
+                struct pollfd pfd{(*it)->fd, POLLIN | POLLERR | POLLHUP, 0};
+                int pr = poll(&pfd, 1, 0);
+                if (pr == 0) {
+                    auto conn = std::move(*it);
+                    conns_.erase(it);
+                    return conn;
+                }
+                it = conns_.erase(it);
+                continue;
+            }
+            ++it;
+        }
+        return nullptr;
+    }
+
+    void release(std::unique_ptr<PooledConn> conn) {
+        if (!conn || conn->fd < 0) return;
+        conn->bio.abort_req = nullptr;
+        conn->last_used = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(mu_);
+        auto now = conn->last_used;
+        for (auto it = conns_.begin(); it != conns_.end();) {
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - (*it)->last_used).count() > 45) {
+                it = conns_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while (conns_.size() >= 8) {
+            conns_.erase(conns_.begin());
+        }
+        conns_.push_back(std::move(conn));
+    }
+
+    void load_session(const std::string& key, mbedtls_ssl_context* ssl) {
+        auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(sess_mu_);
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            if (!(*it)->valid || std::chrono::duration_cast<std::chrono::minutes>(now - (*it)->saved_at).count() > 15) {
+                it = sessions_.erase(it);
+                continue;
+            }
+            if ((*it)->key == key) {
+                mbedtls_ssl_set_session(ssl, &(*it)->sess);
+                return;
+            }
+            ++it;
+        }
+    }
+
+    void save_session(const std::string& key, const mbedtls_ssl_context* ssl) {
+        auto entry = std::make_unique<CachedTlsSession>();
+        if (mbedtls_ssl_get_session(ssl, &entry->sess) != 0) return;
+        entry->key = key;
+        entry->valid = true;
+        entry->saved_at = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(sess_mu_);
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            if ((*it)->key == key) it = sessions_.erase(it);
+            else ++it;
+        }
+        while (sessions_.size() >= 12) sessions_.erase(sessions_.begin());
+        sessions_.push_back(std::move(entry));
+    }
+
+private:
+    std::mutex mu_;
+    std::vector<std::unique_ptr<PooledConn>> conns_;
+    std::mutex sess_mu_;
+    std::vector<std::unique_ptr<CachedTlsSession>> sessions_;
+};
+
+HttpConnPool g_http_pool;
+
 HttpClientResponse perform_single(const HttpClientRequest& req) {
     HttpClientResponse resp;
     resp.final_url = req.url;
@@ -378,332 +536,348 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
         }
     }
 
-    std::string conn_err;
-    int fd = connect_tcp(u.host, u.port, std::max(1000, rem_ms()), req.abort_req, conn_err);
-    if (fd < 0) {
-        resp.error = conn_err;
-        return resp;
-    }
+    const std::string pool_key = u.scheme + "://" + u.host + ":" + std::to_string(u.port) +
+                                 (req.verify_tls ? ":v1" : ":v0");
 
-    BioCtx bio{fd, req.abort_req};
-    mbedtls_ssl_context ssl {};
-    mbedtls_ssl_config conf {};
-    mbedtls_ctr_drbg_context drbg {};
-    mbedtls_entropy_context entropy {};
-    bool tls_init = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        resp = HttpClientResponse{};
+        resp.final_url = req.url;
 
-    auto cleanup = [&]() {
-        if (tls_init) {
-            mbedtls_ssl_free(&ssl);
-            mbedtls_ssl_config_free(&conf);
-            mbedtls_ctr_drbg_free(&drbg);
-            mbedtls_entropy_free(&entropy);
-            tls_init = false;
+        bool from_pool = false;
+        std::unique_ptr<PooledConn> conn;
+        if (attempt == 0 && !req.on_body_progress) {
+            conn = g_http_pool.acquire(pool_key);
+            if (conn) from_pool = true;
         }
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
-        }
-    };
+        if (!conn) {
+            std::string conn_err;
+            int fd = connect_tcp(u.host, u.port, std::max(1000, rem_ms()), req.abort_req, conn_err);
+            if (fd < 0) {
+                resp.error = conn_err;
+                return resp;
+            }
+            int nodelay = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            conn = std::make_unique<PooledConn>();
+            conn->key = pool_key;
+            conn->fd = fd;
+            conn->use_tls = use_tls;
+            conn->bio = BioCtx{fd, req.abort_req};
 
-    if (use_tls) {
-        mbedtls_ssl_init(&ssl);
-        mbedtls_ssl_config_init(&conf);
-        mbedtls_ctr_drbg_init(&drbg);
-        mbedtls_entropy_init(&entropy);
-        tls_init = true;
+            if (use_tls) {
+                mbedtls_ssl_init(&conn->ssl);
+                mbedtls_ssl_config_init(&conn->conf);
+                mbedtls_ctr_drbg_init(&conn->drbg);
+                mbedtls_entropy_init(&conn->entropy);
+                conn->tls_init = true;
 
-        const char* pers = "openstation_httpclient";
-        int rc = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
-                                       reinterpret_cast<const unsigned char*>(pers), strlen(pers));
-        if (rc != 0 ||
-            (rc = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
-                                              MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT)) != 0) {
-            resp.error = "TLS config failed: " + mbed_err(rc);
-            cleanup();
-            return resp;
-        }
+                const char* pers = "openstation_httpclient";
+                int rc = mbedtls_ctr_drbg_seed(&conn->drbg, mbedtls_entropy_func, &conn->entropy,
+                                               reinterpret_cast<const unsigned char*>(pers), strlen(pers));
+                if (rc != 0 ||
+                    (rc = mbedtls_ssl_config_defaults(&conn->conf, MBEDTLS_SSL_IS_CLIENT,
+                                                      MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT)) != 0) {
+                    resp.error = "TLS config failed: " + mbed_err(rc);
+                    return resp;
+                }
 
-        if (req.verify_tls) {
-            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-            mbedtls_ssl_conf_ca_chain(&conf, ca_chain, nullptr);
+                if (req.verify_tls) {
+                    mbedtls_ssl_conf_authmode(&conn->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+                    mbedtls_ssl_conf_ca_chain(&conn->conf, ca_chain, nullptr);
+                } else {
+                    mbedtls_ssl_conf_authmode(&conn->conf, MBEDTLS_SSL_VERIFY_NONE);
+                }
+                mbedtls_ssl_conf_rng(&conn->conf, mbedtls_ctr_drbg_random, &conn->drbg);
+
+                if ((rc = mbedtls_ssl_setup(&conn->ssl, &conn->conf)) != 0 ||
+                    (rc = mbedtls_ssl_set_hostname(&conn->ssl, u.host.c_str())) != 0) {
+                    resp.error = "TLS setup failed: " + mbed_err(rc);
+                    return resp;
+                }
+                g_http_pool.load_session(pool_key, &conn->ssl);
+                mbedtls_ssl_set_bio(&conn->ssl, &conn->bio, &tls_bio_send, &tls_bio_recv, nullptr);
+
+                while (!aborted(req.abort_req)) {
+                    rc = mbedtls_ssl_handshake(&conn->ssl);
+                    if (rc == 0) break;
+                    if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                        int r = rem_ms();
+                        if (r <= 0) {
+                            resp.error = "TLS handshake timeout";
+                            return resp;
+                        }
+                        short ev = (rc == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN;
+                        int pr = wait_fd(conn->fd, ev, r, req.abort_req);
+                        if (pr <= 0) {
+                            resp.error = (pr == -2) ? "aborted" : "TLS handshake timeout";
+                            return resp;
+                        }
+                        continue;
+                    }
+                    uint32_t vf = mbedtls_ssl_get_verify_result(&conn->ssl);
+                    char vb[192] = {};
+                    if (vf != 0) mbedtls_x509_crt_verify_info(vb, sizeof(vb), "", vf);
+                    resp.error = "TLS handshake failed: " + mbed_err(rc) + (vf ? std::string(" ") + vb : "");
+                    return resp;
+                }
+                if (aborted(req.abort_req)) {
+                    resp.error = "aborted";
+                    return resp;
+                }
+                g_http_pool.save_session(pool_key, &conn->ssl);
+            }
         } else {
-            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
+            conn->bio.abort_req = req.abort_req;
         }
-        mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
 
-        if ((rc = mbedtls_ssl_setup(&ssl, &conf)) != 0 ||
-            (rc = mbedtls_ssl_set_hostname(&ssl, u.host.c_str())) != 0) {
-            resp.error = "TLS setup failed: " + mbed_err(rc);
-            cleanup();
+        auto write_all = [&](const uint8_t* data, size_t len) -> bool {
+            size_t off = 0;
+            while (off < len && !aborted(req.abort_req)) {
+                int rc = 0;
+                if (use_tls) {
+                    rc = mbedtls_ssl_write(&conn->ssl, data + off, len - off);
+                    if (rc > 0) { off += static_cast<size_t>(rc); continue; }
+                    if (rc != MBEDTLS_ERR_SSL_WANT_WRITE && rc != MBEDTLS_ERR_SSL_WANT_READ) return false;
+                } else {
+                    ssize_t n = ::send(conn->fd, data + off, len - off, MSG_NOSIGNAL);
+                    if (n > 0) { off += static_cast<size_t>(n); continue; }
+                    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
+                    rc = MBEDTLS_ERR_SSL_WANT_WRITE;
+                }
+                int r = rem_ms();
+                if (r <= 0) return false;
+                short ev = (rc == MBEDTLS_ERR_SSL_WANT_READ) ? POLLIN : POLLOUT;
+                if (wait_fd(conn->fd, ev, r, req.abort_req) <= 0) return false;
+            }
+            return off == len;
+        };
+
+        auto read_some = [&](uint8_t* dst, size_t cap, int& err_code) -> int {
+            err_code = 0;
+            while (!aborted(req.abort_req)) {
+                if (use_tls && mbedtls_ssl_get_bytes_avail(&conn->ssl) == 0) {
+                    int r = rem_ms();
+                    if (r <= 0) return 0;
+                    int pr = wait_fd(conn->fd, POLLIN, r, req.abort_req);
+                    if (pr == 0) return 0;
+                    if (pr < 0) { err_code = -1; return -1; }
+                } else if (!use_tls) {
+                    int r = rem_ms();
+                    if (r <= 0) return 0;
+                    int pr = wait_fd(conn->fd, POLLIN, r, req.abort_req);
+                    if (pr == 0) return 0;
+                    if (pr < 0) { err_code = -1; return -1; }
+                }
+
+                if (use_tls) {
+                    int rc = mbedtls_ssl_read(&conn->ssl, dst, cap);
+                    if (rc > 0) return rc;
+                    if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+                    if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || rc == 0) return -2;
+                    err_code = rc;
+                    return -1;
+                } else {
+                    ssize_t n = ::recv(conn->fd, dst, cap, 0);
+                    if (n > 0) return static_cast<int>(n);
+                    if (n == 0) return -2;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+                    err_code = errno;
+                    return -1;
+                }
+            }
+            return -1;
+        };
+
+        std::string method = req.method.empty() ? "GET" : req.method;
+        for (char& c : method) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+
+        std::string host_hdr = u.host;
+        if (u.explicit_port) host_hdr += ":" + std::to_string(u.port);
+
+        bool has_ua = false;
+        bool has_accept = false;
+        bool has_ct = false;
+        std::string extra_hdrs;
+        for (const auto& [k, v] : req.headers) {
+            std::string lk = to_lower_ascii(k);
+            if (lk == "host" || lk == "connection" || lk == "content-length" || lk == "accept-encoding") continue;
+            if (lk == "user-agent") has_ua = true;
+            if (lk == "accept") has_accept = true;
+            if (lk == "content-type") has_ct = true;
+            extra_hdrs += k + ": " + v + "\r\n";
+        }
+
+        const bool want_keep_alive = !req.on_body_progress;
+        std::string raw_req;
+        raw_req.reserve(512 + req.body.size());
+        raw_req += method + " " + u.target + " HTTP/1.1\r\n";
+        raw_req += "Host: " + host_hdr + "\r\n";
+        if (!has_ua) raw_req += std::string("User-Agent: ") + kDefaultUserAgent + "\r\n";
+        if (!has_accept) raw_req += "Accept: */*\r\n";
+        raw_req += "Accept-Encoding: identity\r\n";
+        raw_req += want_keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+        raw_req += extra_hdrs;
+        if (method == "POST" || method == "PUT" || method == "PATCH" || !req.body.empty()) {
+            if (!has_ct && !req.body.empty()) raw_req += "Content-Type: application/json\r\n";
+            raw_req += "Content-Length: " + std::to_string(req.body.size()) + "\r\n";
+        }
+        raw_req += "\r\n";
+        if (!req.body.empty()) raw_req += req.body;
+
+        if (!write_all(reinterpret_cast<const uint8_t*>(raw_req.data()), raw_req.size())) {
+            if (from_pool && attempt == 0) continue;
+            resp.error = "Failed to send HTTP request";
             return resp;
         }
-        mbedtls_ssl_set_bio(&ssl, &bio, &tls_bio_send, &tls_bio_recv, nullptr);
 
-        while (!aborted(req.abort_req)) {
-            rc = mbedtls_ssl_handshake(&ssl);
-            if (rc == 0) break;
-            if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                int r = rem_ms();
-                if (r <= 0) {
-                    resp.error = "TLS handshake timeout";
-                    cleanup();
-                    return resp;
-                }
-                short ev = (rc == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN;
-                int pr = wait_fd(fd, ev, r, req.abort_req);
-                if (pr <= 0) {
-                    resp.error = (pr == -2) ? "aborted" : "TLS handshake timeout";
-                    cleanup();
-                    return resp;
-                }
-                continue;
-            }
-            uint32_t vf = mbedtls_ssl_get_verify_result(&ssl);
-            char vb[192] = {};
-            if (vf != 0) mbedtls_x509_crt_verify_info(vb, sizeof(vb), "", vf);
-            resp.error = "TLS handshake failed: " + mbed_err(rc) + (vf ? std::string(" ") + vb : "");
-            cleanup();
-            return resp;
-        }
-        if (aborted(req.abort_req)) {
-            resp.error = "aborted";
-            cleanup();
-            return resp;
-        }
-    }
-
-    auto write_all = [&](const uint8_t* data, size_t len) -> bool {
-        size_t off = 0;
-        while (off < len && !aborted(req.abort_req)) {
-            int rc = 0;
-            if (use_tls) {
-                rc = mbedtls_ssl_write(&ssl, data + off, len - off);
-                if (rc > 0) { off += static_cast<size_t>(rc); continue; }
-                if (rc != MBEDTLS_ERR_SSL_WANT_WRITE && rc != MBEDTLS_ERR_SSL_WANT_READ) return false;
-            } else {
-                ssize_t n = ::send(fd, data + off, len - off, MSG_NOSIGNAL);
-                if (n > 0) { off += static_cast<size_t>(n); continue; }
-                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
-                rc = MBEDTLS_ERR_SSL_WANT_WRITE;
-            }
-            int r = rem_ms();
-            if (r <= 0) return false;
-            short ev = (rc == MBEDTLS_ERR_SSL_WANT_READ) ? POLLIN : POLLOUT;
-            if (wait_fd(fd, ev, r, req.abort_req) <= 0) return false;
-        }
-        return off == len;
-    };
-
-    auto read_some = [&](uint8_t* dst, size_t cap, int& err_code) -> int {
-        err_code = 0;
-        while (!aborted(req.abort_req)) {
-            if (use_tls && mbedtls_ssl_get_bytes_avail(&ssl) == 0) {
-                int r = rem_ms();
-                if (r <= 0) return 0; // timeout
-                int pr = wait_fd(fd, POLLIN, r, req.abort_req);
-                if (pr == 0) return 0;
-                if (pr < 0) { err_code = -1; return -1; }
-            } else if (!use_tls) {
-                int r = rem_ms();
-                if (r <= 0) return 0;
-                int pr = wait_fd(fd, POLLIN, r, req.abort_req);
-                if (pr == 0) return 0;
-                if (pr < 0) { err_code = -1; return -1; }
-            }
-
-            if (use_tls) {
-                int rc = mbedtls_ssl_read(&ssl, dst, cap);
-                if (rc > 0) return rc;
-                if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
-                if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || rc == 0) return -2;
-                err_code = rc;
-                return -1;
-            } else {
-                ssize_t n = ::recv(fd, dst, cap, 0);
-                if (n > 0) return static_cast<int>(n);
-                if (n == 0) return -2;
-                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
-                err_code = errno;
-                return -1;
-            }
-        }
-        return -1;
-    };
-
-    // Build HTTP request
-    std::string method = req.method.empty() ? "GET" : req.method;
-    for (char& c : method) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-
-    std::string host_hdr = u.host;
-    if (u.explicit_port) host_hdr += ":" + std::to_string(u.port);
-
-    bool has_ua = false;
-    bool has_accept = false;
-    bool has_ct = false;
-    std::string extra_hdrs;
-    for (const auto& [k, v] : req.headers) {
-        std::string lk = to_lower_ascii(k);
-        if (lk == "host" || lk == "connection" || lk == "content-length" || lk == "accept-encoding") continue;
-        if (lk == "user-agent") has_ua = true;
-        if (lk == "accept") has_accept = true;
-        if (lk == "content-type") has_ct = true;
-        extra_hdrs += k + ": " + v + "\r\n";
-    }
-
-    std::string raw_req;
-    raw_req.reserve(512 + req.body.size());
-    raw_req += method + " " + u.target + " HTTP/1.1\r\n";
-    raw_req += "Host: " + host_hdr + "\r\n";
-    if (!has_ua) raw_req += std::string("User-Agent: ") + kDefaultUserAgent + "\r\n";
-    if (!has_accept) raw_req += "Accept: */*\r\n";
-    raw_req += "Accept-Encoding: identity\r\n";
-    raw_req += "Connection: close\r\n";
-    raw_req += extra_hdrs;
-    if (method == "POST" || method == "PUT" || method == "PATCH" || !req.body.empty()) {
-        if (!has_ct && !req.body.empty()) raw_req += "Content-Type: application/json\r\n";
-        raw_req += "Content-Length: " + std::to_string(req.body.size()) + "\r\n";
-    }
-    raw_req += "\r\n";
-    if (!req.body.empty()) raw_req += req.body;
-
-    if (!write_all(reinterpret_cast<const uint8_t*>(raw_req.data()), raw_req.size())) {
-        resp.error = "Failed to send HTTP request";
-        cleanup();
-        return resp;
-    }
-
-    // Read response headers + initial body bytes
-    std::string raw_rx;
-    raw_rx.reserve(8192);
-    size_t hdr_end = std::string::npos;
-    uint8_t buf[8192];
-    while (raw_rx.size() < 65536) {
-        int rerr = 0;
-        int n = read_some(buf, sizeof(buf), rerr);
-        if (n > 0) {
-            raw_rx.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
-            hdr_end = raw_rx.find("\r\n\r\n");
-            if (hdr_end != std::string::npos) break;
-            continue;
-        }
-        if (n == -2) break;
-        resp.error = (n == 0) ? "HTTP response header timeout" : "HTTP response read error";
-        cleanup();
-        return resp;
-    }
-
-    if (hdr_end == std::string::npos) {
-        resp.error = "Malformed HTTP response headers";
-        cleanup();
-        return resp;
-    }
-
-    std::string header_block = raw_rx.substr(0, hdr_end);
-    std::string body_raw = raw_rx.substr(hdr_end + 4);
-
-    // Parse status line
-    size_t first_nl = header_block.find("\r\n");
-    std::string status_line = (first_nl == std::string::npos) ? header_block : header_block.substr(0, first_nl);
-    size_t sp1 = status_line.find(' ');
-    if (sp1 != std::string::npos) {
-        size_t sp2 = status_line.find(' ', sp1 + 1);
-        resp.status_code = std::atoi(status_line.substr(sp1 + 1).c_str());
-        if (sp2 != std::string::npos) resp.status_text = trim_ws(status_line.substr(sp2 + 1));
-    }
-
-    // Parse headers
-    size_t pos = (first_nl == std::string::npos) ? header_block.size() : (first_nl + 2);
-    while (pos < header_block.size()) {
-        size_t nl = header_block.find("\r\n", pos);
-        if (nl == std::string::npos) nl = header_block.size();
-        std::string line = header_block.substr(pos, nl - pos);
-        size_t colon = line.find(':');
-        if (colon != std::string::npos) {
-            std::string k = to_lower_ascii(trim_ws(line.substr(0, colon)));
-            std::string v = trim_ws(line.substr(colon + 1));
-            resp.headers[k] = v;
-        }
-        pos = nl + 2;
-    }
-
-    if (auto it = resp.headers.find("content-type"); it != resp.headers.end()) {
-        resp.content_type = it->second;
-    }
-
-    bool no_body = (method == "HEAD" || resp.status_code == 204 || resp.status_code == 304);
-    bool is_chunked = false;
-    if (auto it = resp.headers.find("transfer-encoding"); it != resp.headers.end()) {
-        if (to_lower_ascii(it->second).find("chunked") != std::string::npos) is_chunked = true;
-    }
-    int64_t content_len = -1;
-    if (auto it = resp.headers.find("content-length"); it != resp.headers.end()) {
-        content_len = std::atoll(it->second.c_str());
-    }
-
-    const size_t cap = std::max<size_t>(4096, req.max_body_bytes);
-    const size_t raw_cap = cap + 65536; // room for chunk headers
-
-    if (!no_body) {
-        while (true) {
-            if (is_chunked) {
-                if (body_raw.find("\r\n0\r\n") != std::string::npos ||
-                    body_raw.rfind("0\r\n\r\n", 0) == 0 ||
-                    body_raw.size() >= raw_cap) {
-                    break;
-                }
-            } else if (content_len >= 0) {
-                if (static_cast<int64_t>(body_raw.size()) >= content_len || body_raw.size() >= cap) {
-                    break;
-                }
-            } else if (body_raw.size() >= cap) {
-                break;
-            }
-
-            if (rem_ms() <= 0) break;
+        std::string raw_rx;
+        raw_rx.reserve(8192);
+        size_t hdr_end = std::string::npos;
+        uint8_t buf[8192];
+        bool rx_failed = false;
+        while (raw_rx.size() < 65536) {
             int rerr = 0;
             int n = read_some(buf, sizeof(buf), rerr);
             if (n > 0) {
-                body_raw.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
-                if (req.on_body_progress && resp.status_code == 200 && !is_chunked)
-                    req.on_body_progress(body_raw.size());
+                raw_rx.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+                hdr_end = raw_rx.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) break;
                 continue;
             }
-            if (n == -2 || n == 0) break;
+            if (n == -2) break;
+            resp.error = (n == 0) ? "HTTP response header timeout" : "HTTP response read error";
+            rx_failed = true;
             break;
         }
-    }
+        if (rx_failed || hdr_end == std::string::npos) {
+            if (from_pool && attempt == 0 && raw_rx.empty()) continue;
+            if (resp.error.empty()) resp.error = "Malformed HTTP response headers";
+            return resp;
+        }
 
-    cleanup();
+        std::string header_block = raw_rx.substr(0, hdr_end);
+        std::string body_raw = raw_rx.substr(hdr_end + 4);
 
-    if (no_body) {
-        resp.body.clear();
-    } else if (is_chunked) {
-        std::string decoded;
-        if (decode_chunked(body_raw, decoded, cap, resp.truncated)) {
-            resp.body = std::move(decoded);
-        } else if (!decoded.empty()) {
-            resp.body = std::move(decoded);
-            resp.truncated = true;
+        size_t first_nl = header_block.find("\r\n");
+        std::string status_line = (first_nl == std::string::npos) ? header_block : header_block.substr(0, first_nl);
+        size_t sp1 = status_line.find(' ');
+        if (sp1 != std::string::npos) {
+            size_t sp2 = status_line.find(' ', sp1 + 1);
+            resp.status_code = std::atoi(status_line.substr(sp1 + 1).c_str());
+            if (sp2 != std::string::npos) resp.status_text = trim_ws(status_line.substr(sp2 + 1));
+        }
+
+        size_t pos = (first_nl == std::string::npos) ? header_block.size() : (first_nl + 2);
+        while (pos < header_block.size()) {
+            size_t nl = header_block.find("\r\n", pos);
+            if (nl == std::string::npos) nl = header_block.size();
+            std::string line = header_block.substr(pos, nl - pos);
+            size_t colon = line.find(':');
+            if (colon != std::string::npos) {
+                std::string k = to_lower_ascii(trim_ws(line.substr(0, colon)));
+                std::string v = trim_ws(line.substr(colon + 1));
+                resp.headers[k] = v;
+            }
+            pos = nl + 2;
+        }
+
+        if (auto it = resp.headers.find("content-type"); it != resp.headers.end()) {
+            resp.content_type = it->second;
+        }
+
+        bool server_close = false;
+        if (auto it = resp.headers.find("connection"); it != resp.headers.end()) {
+            if (to_lower_ascii(it->second).find("close") != std::string::npos) server_close = true;
+        }
+
+        bool no_body = (method == "HEAD" || resp.status_code == 204 || resp.status_code == 304);
+        bool is_chunked = false;
+        if (auto it = resp.headers.find("transfer-encoding"); it != resp.headers.end()) {
+            if (to_lower_ascii(it->second).find("chunked") != std::string::npos) is_chunked = true;
+        }
+        int64_t content_len = -1;
+        if (auto it = resp.headers.find("content-length"); it != resp.headers.end()) {
+            content_len = std::atoll(it->second.c_str());
+        }
+
+        const size_t cap = std::max<size_t>(4096, req.max_body_bytes);
+        const size_t raw_cap = cap + 65536;
+        bool saw_eof = false;
+        bool chunk_done = false;
+
+        if (!no_body) {
+            while (true) {
+                if (is_chunked) {
+                    if (is_chunked_complete(body_raw)) {
+                        chunk_done = true;
+                        break;
+                    }
+                    if (body_raw.size() >= raw_cap) break;
+                } else if (content_len >= 0) {
+                    if (static_cast<int64_t>(body_raw.size()) >= content_len || body_raw.size() >= cap) {
+                        break;
+                    }
+                } else if (body_raw.size() >= cap) {
+                    break;
+                }
+
+                if (rem_ms() <= 0) break;
+                int rerr = 0;
+                int n = read_some(buf, sizeof(buf), rerr);
+                if (n > 0) {
+                    body_raw.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+                    if (req.on_body_progress && resp.status_code == 200 && !is_chunked)
+                        req.on_body_progress(body_raw.size());
+                    continue;
+                }
+                if (n == -2) { saw_eof = true; break; }
+                break;
+            }
+        }
+
+        bool clean_eof_for_reuse = false;
+        if (!server_close && want_keep_alive && !saw_eof && !aborted(req.abort_req)) {
+            if (no_body && body_raw.empty()) clean_eof_for_reuse = true;
+            else if (!is_chunked && content_len >= 0 && static_cast<int64_t>(body_raw.size()) == content_len) clean_eof_for_reuse = true;
+            else if (is_chunked && chunk_done) clean_eof_for_reuse = true;
+        }
+
+        if (no_body) {
+            resp.body.clear();
+        } else if (is_chunked) {
+            std::string decoded;
+            if (decode_chunked(body_raw, decoded, cap, resp.truncated)) {
+                resp.body = std::move(decoded);
+            } else if (!decoded.empty()) {
+                resp.body = std::move(decoded);
+                resp.truncated = true;
+            } else {
+                if (body_raw.size() > cap) {
+                    body_raw.resize(cap);
+                    resp.truncated = true;
+                }
+                resp.body = std::move(body_raw);
+            }
         } else {
+            if (content_len >= 0 && static_cast<size_t>(content_len) < body_raw.size()) {
+                body_raw.resize(static_cast<size_t>(content_len));
+                clean_eof_for_reuse = false;
+            }
             if (body_raw.size() > cap) {
                 body_raw.resize(cap);
                 resp.truncated = true;
+                clean_eof_for_reuse = false;
             }
             resp.body = std::move(body_raw);
         }
-    } else {
-        if (content_len >= 0 && static_cast<size_t>(content_len) < body_raw.size()) {
-            body_raw.resize(static_cast<size_t>(content_len));
-        }
-        if (body_raw.size() > cap) {
-            body_raw.resize(cap);
-            resp.truncated = true;
-        }
-        resp.body = std::move(body_raw);
-    }
 
-    resp.ok = (resp.status_code > 0);
+        if (clean_eof_for_reuse && !resp.truncated) {
+            g_http_pool.release(std::move(conn));
+        }
+
+        resp.ok = (resp.status_code > 0);
+        return resp;
+    }
     return resp;
 }
 

@@ -12,6 +12,12 @@ int main() {
     assert(quick_command_from_transcript("  на паузу! ").command == QuickCommand::Pause);
     assert(quick_command_from_transcript("сними с паузы").command == QuickCommand::Play);
     assert(quick_command_from_transcript("предыдущий трек").command == QuickCommand::Previous);
+    assert(quick_command_from_transcript("предыдущий").command == QuickCommand::Previous);
+    assert(quick_command_from_transcript("следующий!").command == QuickCommand::Next);
+    assert(quick_command_from_transcript("продолжить").command == QuickCommand::Play);
+    assert(quick_command_from_transcript("продолжим").command == QuickCommand::Play);
+    assert(quick_command_from_transcript("громче пожалуйста").command == QuickCommand::Louder);
+    assert(quick_command_from_transcript("потише").command == QuickCommand::Quieter);
     assert(quick_command_from_transcript("следующее видео").command == QuickCommand::VideoNext);
     assert(quick_command_from_transcript("там можно сделать громче музыку").command == QuickCommand::None);
     assert(quick_command_from_transcript("перемотай назад на двадцать секунд").seconds == -20);
@@ -25,6 +31,15 @@ int main() {
     assert(quick_command_from_transcript("найди на ютуби джаз").query == "джаз");
     const auto play = quick_command_from_transcript("включи на youtube северное сияние");
     assert(play.command == QuickCommand::YouTube && play.query == "северное сияние");
+    assert(quick_command_from_transcript("лайк!").command == QuickCommand::Like);
+    assert(quick_command_from_transcript("поставь лайк.").command == QuickCommand::Like);
+    assert(quick_command_from_transcript("дизлайк?").command == QuickCommand::Dislike);
+    assert(quick_command_from_transcript("не нравится").command == QuickCommand::Dislike);
+    assert(quick_command_from_transcript("выключи будильник").command == QuickCommand::StopAlarm);
+    assert(quick_command_from_transcript("стоп будильник").command == QuickCommand::StopAlarm);
+    assert(quick_command_from_transcript("отмени таймер").command == QuickCommand::StopTimer);
+    assert(quick_command_from_transcript("включи ночной режим").command == QuickCommand::NightModeOn);
+    assert(quick_command_from_transcript("выключи ночной режим").command == QuickCommand::NightModeOff);
 
     QuietSpeech voiced, unvoiced, silence, noise_floor;
     std::array<int16_t, 320> frame{};

@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -16,6 +17,17 @@
 namespace openstation {
 
 namespace {
+
+std::atomic<uint64_t> g_upload_seq{1};
+
+bool is_peer_loopback(int fd) {
+    struct sockaddr_in addr {};
+    socklen_t len = sizeof(addr);
+    if (getpeername(fd, reinterpret_cast<struct sockaddr*>(&addr), &len) == 0 && addr.sin_family == AF_INET) {
+        return ntohl(addr.sin_addr.s_addr) == INADDR_LOOPBACK;
+    }
+    return false;
+}
 
 // Compact RFC 3174 SHA-1 for WebSocket Sec-WebSocket-Accept handshake
 void sha1_digest(const std::string& input, uint8_t out[20]) {
@@ -123,11 +135,12 @@ HttpWsServer::~HttpWsServer() {
     stop();
 }
 
-bool HttpWsServer::start(int port, ApiHandler api_cb, WsCmdHandler ws_cb) {
+bool HttpWsServer::start(int port, ApiHandler api_cb, WsCmdHandler ws_cb, WsAuthHandler ws_auth_cb) {
     if (running_.load()) stop();
     port_ = port;
     api_cb_ = std::move(api_cb);
     ws_cb_ = std::move(ws_cb);
+    ws_auth_cb_ = std::move(ws_auth_cb);
 
     listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) {
@@ -349,245 +362,329 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         }
     } guard{this, slot, &ws_client, cfd};
 
-    struct timeval tv {10, 0};
-    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    struct timeval stv {2, 0};
-    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+    const bool peer_loopback = is_peer_loopback(cfd);
+    std::string rx_carry;
+    rx_carry.reserve(2048);
 
-    std::string raw;
-    raw.reserve(2048);
-    char tmp[2048];
-    size_t hdr_end = std::string::npos;
-    while (running_.load() && raw.size() < 32768) {
-        ssize_t n = recv(cfd, tmp, sizeof(tmp), 0);
-        if (n <= 0) return;
-        raw.append(tmp, static_cast<size_t>(n));
-        hdr_end = raw.find("\r\n\r\n");
-        if (hdr_end != std::string::npos) break;
-    }
-    if (hdr_end == std::string::npos) return;
+    for (int req_idx = 0; req_idx < 32 && running_.load(); ++req_idx) {
+        struct timeval tv {req_idx == 0 ? 10 : 15, 0};
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct timeval stv {4, 0};
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 
-    std::string hdr_block = raw.substr(0, hdr_end);
-    std::string leftover = raw.substr(hdr_end + 4);
-
-    // Parse request line
-    size_t line_end = hdr_block.find("\r\n");
-    std::string req_line = line_end == std::string::npos ? hdr_block : hdr_block.substr(0, line_end);
-    size_t sp1 = req_line.find(' ');
-    size_t sp2 = sp1 != std::string::npos ? req_line.find(' ', sp1 + 1) : std::string::npos;
-    if (sp1 == std::string::npos || sp2 == std::string::npos) return;
-
-    HttpRequest req;
-    req.method = req_line.substr(0, sp1);
-    std::string full_uri = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
-    size_t qm = full_uri.find('?');
-    if (qm == std::string::npos) {
-        req.path = full_uri;
-    } else {
-        req.path = full_uri.substr(0, qm);
-        req.query = full_uri.substr(qm + 1);
-    }
-
-    // Parse headers
-    size_t content_length = 0;
-    bool is_ws = false;
-    std::string ws_key;
-    std::string ws_protocol;
-    size_t pos = line_end == std::string::npos ? hdr_block.size() : line_end + 2;
-    while (pos < hdr_block.size()) {
-        size_t next = hdr_block.find("\r\n", pos);
-        if (next == std::string::npos) next = hdr_block.size();
-        std::string hline = hdr_block.substr(pos, next - pos);
-        size_t colon = hline.find(':');
-        if (colon != std::string::npos) {
-            std::string k = hline.substr(0, colon);
-            std::string v = hline.substr(colon + 1);
-            for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
-            if (k == "content-length") {
-                content_length = static_cast<size_t>(std::strtoull(v.c_str(), nullptr, 10));
-            } else if (k == "host") {
-                req.host = v;
-            } else if (k == "origin") {
-                req.origin = v;
-            } else if (k == "content-type") {
-                req.content_type = v;
-            } else if (k == "upgrade") {
-                for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                if (v.find("websocket") != std::string::npos) is_ws = true;
-            } else if (k == "sec-websocket-key") {
-                ws_key = v;
-            } else if (k == "sec-websocket-protocol") {
-                ws_protocol = v;
-            }
+        std::string raw = std::move(rx_carry);
+        rx_carry.clear();
+        raw.reserve(2048);
+        char tmp[2048];
+        size_t hdr_end = raw.find("\r\n\r\n");
+        while (hdr_end == std::string::npos && running_.load() && raw.size() < 32768) {
+            ssize_t n = recv(cfd, tmp, sizeof(tmp), 0);
+            if (n <= 0) return;
+            raw.append(tmp, static_cast<size_t>(n));
+            hdr_end = raw.find("\r\n\r\n");
         }
-        pos = next + 2;
-    }
+        if (hdr_end == std::string::npos) return;
 
-    // WebSocket upgrade path
-    if (is_ws && req.path == "/ws" && !ws_key.empty()) {
-        static const char* kGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        uint8_t digest[20];
-        sha1_digest(ws_key + kGuid, digest);
-        std::string accept_key = base64_encode(digest, 20);
-        std::string resp =
-            "HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            "Sec-WebSocket-Accept: " + accept_key + "\r\n";
-        if (!ws_protocol.empty()) {
-            resp += "Sec-WebSocket-Protocol: " + ws_protocol + "\r\n";
-        }
-        resp += "\r\n";
-        if (!send_all(cfd, resp.data(), resp.size())) return;
-        // Clear strict timeout for long-lived WebSocket
-        struct timeval notv {0, 0};
-        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &notv, sizeof(notv));
+        std::string hdr_block = raw.substr(0, hdr_end);
+        std::string leftover = raw.substr(hdr_end + 4);
 
-        ws_client = std::make_shared<WsClient>();
-        ws_client->fd = cfd;
-        {
-            std::lock_guard<std::mutex> lk(ws_mu_);
-            ws_clients_.push_back(ws_client);
-            ws_client_count_.store(ws_clients_.size(), std::memory_order_relaxed);
+        size_t line_end = hdr_block.find("\r\n");
+        std::string req_line = line_end == std::string::npos ? hdr_block : hdr_block.substr(0, line_end);
+        size_t sp1 = req_line.find(' ');
+        size_t sp2 = sp1 != std::string::npos ? req_line.find(' ', sp1 + 1) : std::string::npos;
+        if (sp1 == std::string::npos || sp2 == std::string::npos) return;
+
+        HttpRequest req;
+        req.is_loopback = peer_loopback;
+        req.method = req_line.substr(0, sp1);
+        std::string http_ver = req_line.substr(sp2 + 1);
+        std::string full_uri = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+        size_t qm = full_uri.find('?');
+        if (qm == std::string::npos) {
+            req.path = full_uri;
+        } else {
+            req.path = full_uri.substr(0, qm);
+            req.query = full_uri.substr(qm + 1);
         }
 
-        // Read client WS frames
-        auto recv_exact = [&](uint8_t* dst, size_t n) -> bool {
-            size_t got = 0;
-            while (got < n && running_.load()) {
-                ssize_t r = recv(cfd, dst + got, n - got, 0);
-                if (r <= 0) return false;
-                got += static_cast<size_t>(r);
+        size_t content_length = 0;
+        bool is_ws = false;
+        bool client_close = (http_ver.find("1.0") != std::string::npos);
+        std::string ws_key;
+        std::string ws_protocol;
+        size_t pos = line_end == std::string::npos ? hdr_block.size() : line_end + 2;
+        while (pos < hdr_block.size()) {
+            size_t next = hdr_block.find("\r\n", pos);
+            if (next == std::string::npos) next = hdr_block.size();
+            std::string hline = hdr_block.substr(pos, next - pos);
+            size_t colon = hline.find(':');
+            if (colon != std::string::npos) {
+                std::string k = hline.substr(0, colon);
+                std::string v = hline.substr(colon + 1);
+                for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+                if (k == "content-length") {
+                    content_length = static_cast<size_t>(std::strtoull(v.c_str(), nullptr, 10));
+                } else if (k == "host") {
+                    req.host = v;
+                } else if (k == "origin") {
+                    req.origin = v;
+                } else if (k == "content-type") {
+                    req.content_type = v;
+                } else if (k == "authorization") {
+                    req.authorization = v;
+                } else if (k == "x-openstation-pin") {
+                    req.auth_header = v;
+                } else if (k == "cookie") {
+                    req.cookie = v;
+                } else if (k == "connection") {
+                    std::string lv = v;
+                    for (char& c : lv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (lv.find("close") != std::string::npos) client_close = true;
+                    else if (lv.find("keep-alive") != std::string::npos) client_close = false;
+                } else if (k == "upgrade") {
+                    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (v.find("websocket") != std::string::npos) is_ws = true;
+                } else if (k == "sec-websocket-key") {
+                    ws_key = v;
+                } else if (k == "sec-websocket-protocol") {
+                    ws_protocol = v;
+                }
             }
-            return got == n;
-        };
+            pos = next + 2;
+        }
 
-        while (running_.load()) {
-            uint8_t b[2];
-            if (!recv_exact(b, 2)) break;
-            uint8_t opcode = b[0] & 0x0F;
-            bool masked = (b[1] & 0x80) != 0;
-            uint64_t plen = b[1] & 0x7F;
-            if (plen == 126) {
-                uint8_t ext[2];
-                if (!recv_exact(ext, 2)) break;
-                plen = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
-            } else if (plen == 127) {
-                uint8_t ext[8];
-                if (!recv_exact(ext, 8)) break;
-                plen = 0;
-                for (int i = 0; i < 8; ++i) plen = (plen << 8) | ext[i];
+        // WebSocket upgrade path
+        if (is_ws && req.path == "/ws" && !ws_key.empty()) {
+            if (ws_auth_cb_ && !ws_auth_cb_(req)) {
+                static const char kUnauth[] =
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"error\":\"auth_required\"}";
+                send_all(cfd, kUnauth, sizeof(kUnauth) - 1);
+                return;
             }
-            if (plen > 262144) break;
+            static const char* kGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+            uint8_t digest[20];
+            sha1_digest(ws_key + kGuid, digest);
+            std::string accept_key = base64_encode(digest, 20);
+            std::string resp =
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: " + accept_key + "\r\n";
+            if (!ws_protocol.empty()) {
+                resp += "Sec-WebSocket-Protocol: " + ws_protocol + "\r\n";
+            }
+            resp += "\r\n";
+            if (!send_all(cfd, resp.data(), resp.size())) return;
+            struct timeval notv {0, 0};
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &notv, sizeof(notv));
 
-            uint8_t mask[4] = {0};
-            if (masked && !recv_exact(mask, 4)) break;
-            std::string pl(static_cast<size_t>(plen), '\0');
-            if (plen > 0 && !recv_exact(reinterpret_cast<uint8_t*>(&pl[0]), static_cast<size_t>(plen))) break;
-            if (masked) {
-                for (size_t i = 0; i < pl.size(); ++i) pl[i] ^= static_cast<char>(mask[i % 4]);
+            ws_client = std::make_shared<WsClient>();
+            ws_client->fd = cfd;
+            {
+                std::lock_guard<std::mutex> lk(ws_mu_);
+                ws_clients_.push_back(ws_client);
+                ws_client_count_.store(ws_clients_.size(), std::memory_order_relaxed);
             }
 
-            if (opcode == 0x08) { // close
-                break;
-            } else if (opcode == 0x09) { // ping -> pong
-                std::lock_guard<std::mutex> slk(ws_client->send_mu);
-                if (!ws_client->dead) {
-                    if (!send_ws_frame(cfd, 0x0A, reinterpret_cast<const uint8_t*>(pl.data()), pl.size())) {
-                        ws_client->dead = true;
-                        break;
+            auto recv_exact = [&](uint8_t* dst, size_t n) -> bool {
+                size_t got = 0;
+                while (got < n && running_.load()) {
+                    ssize_t r = recv(cfd, dst + got, n - got, 0);
+                    if (r <= 0) return false;
+                    got += static_cast<size_t>(r);
+                }
+                return got == n;
+            };
+
+            while (running_.load()) {
+                uint8_t b[2];
+                if (!recv_exact(b, 2)) break;
+                uint8_t opcode = b[0] & 0x0F;
+                bool masked = (b[1] & 0x80) != 0;
+                uint64_t plen = b[1] & 0x7F;
+                if (plen == 126) {
+                    uint8_t ext[2];
+                    if (!recv_exact(ext, 2)) break;
+                    plen = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
+                } else if (plen == 127) {
+                    uint8_t ext[8];
+                    if (!recv_exact(ext, 8)) break;
+                    plen = 0;
+                    for (int i = 0; i < 8; ++i) plen = (plen << 8) | ext[i];
+                }
+                if (plen > 262144) break;
+
+                uint8_t mask[4] = {0};
+                if (masked && !recv_exact(mask, 4)) break;
+                std::string pl(static_cast<size_t>(plen), '\0');
+                if (plen > 0 && !recv_exact(reinterpret_cast<uint8_t*>(&pl[0]), static_cast<size_t>(plen))) break;
+                if (masked) {
+                    for (size_t i = 0; i < pl.size(); ++i) pl[i] ^= static_cast<char>(mask[i % 4]);
+                }
+
+                if (opcode == 0x08) {
+                    break;
+                } else if (opcode == 0x09) {
+                    std::lock_guard<std::mutex> slk(ws_client->send_mu);
+                    if (!ws_client->dead) {
+                        if (!send_ws_frame(cfd, 0x0A, reinterpret_cast<const uint8_t*>(pl.data()), pl.size())) {
+                            ws_client->dead = true;
+                            break;
+                        }
+                    }
+                } else if (opcode == 0x01) {
+                    if (pl.find("\"mic_audio\"") != std::string::npos) {
+                        bool en = pl.find("true") != std::string::npos;
+                        std::lock_guard<std::mutex> lk(ws_mu_);
+                        ws_client->want_audio = en;
+                    } else if (ws_cb_) {
+                        ws_cb_(pl);
                     }
                 }
-            } else if (opcode == 0x01) {
-                if (pl.find("\"mic_audio\"") != std::string::npos) {
-                    bool en = pl.find("true") != std::string::npos;
-                    std::lock_guard<std::mutex> lk(ws_mu_);
-                    ws_client->want_audio = en;
-                } else if (ws_cb_) {
-                    ws_cb_(pl);
+            }
+            remove_ws_client(cfd);
+            return;
+        }
+
+        // Read remaining HTTP POST body (stream large APK/bootanim uploads straight to disk to avoid 160 MiB RAM spike)
+        const size_t max_body = (req.path == "/api/apps/install")
+                                    ? (160ULL * 1024ULL * 1024ULL)
+                                    : ((req.path == "/api/bootanim/upload")
+                                           ? (24ULL * 1024ULL * 1024ULL)
+                                           : 2097152ULL);
+        if (content_length > max_body) {
+            char ebuf[96];
+            snprintf(ebuf, sizeof(ebuf), "{\"error\":\"file too large (max %llu MB)\"}", max_body / (1024ULL * 1024ULL));
+            HttpResponse too_big = HttpResponse::json(ebuf, 413);
+            char hbuf[512];
+            int hlen = snprintf(hbuf, sizeof(hbuf),
+                                "HTTP/1.1 %d %s\r\n"
+                                "Content-Type: %s\r\n"
+                                "Content-Length: %zu\r\n"
+                                "Cache-Control: no-store\r\n"
+                                "Connection: close\r\n\r\n",
+                                too_big.status, status_text(too_big.status),
+                                too_big.content_type.c_str(), too_big.body.size());
+            send_all(cfd, hbuf, static_cast<size_t>(hlen));
+            send_all(cfd, too_big.body.data(), too_big.body.size());
+            return;
+        }
+
+        const bool stream_to_file =
+            (content_length > 262144) &&
+            (req.path == "/api/apps/install" || req.path == "/api/bootanim/upload");
+        if (content_length > 262144) {
+            struct timeval long_tv {120, 0};
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &long_tv, sizeof(long_tv));
+        }
+
+        if (stream_to_file) {
+            client_close = true;
+            mkdir("/data/local/openstation/ota_tmp", 0755);
+            char tmppath[160];
+            snprintf(tmppath, sizeof(tmppath), "/data/local/openstation/ota_tmp/stream_%llu.bin",
+                     static_cast<unsigned long long>(g_upload_seq.fetch_add(1)));
+            FILE* fp = fopen(tmppath, "wb");
+            if (!fp) {
+                HttpResponse ioe = HttpResponse::json("{\"ok\":false,\"error\":\"Failed to create upload file\"}", 500);
+                char hbuf[512];
+                int hlen = snprintf(hbuf, sizeof(hbuf),
+                                    "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                                    ioe.status, status_text(ioe.status), ioe.content_type.c_str(), ioe.body.size());
+                send_all(cfd, hbuf, static_cast<size_t>(hlen));
+                send_all(cfd, ioe.body.data(), ioe.body.size());
+                return;
+            }
+            size_t written_total = 0;
+            bool write_ok = true;
+            if (!leftover.empty()) {
+                size_t take = std::min(leftover.size(), content_length);
+                if (fwrite(leftover.data(), 1, take, fp) != take) write_ok = false;
+                written_total += take;
+                leftover.clear();
+            }
+            std::vector<char> io_buf(32768);
+            while (write_ok && written_total < content_length && running_.load()) {
+                ssize_t n = recv(cfd, io_buf.data(), std::min(io_buf.size(), content_length - written_total), 0);
+                if (n <= 0) break;
+                if (fwrite(io_buf.data(), 1, static_cast<size_t>(n), fp) != static_cast<size_t>(n)) {
+                    write_ok = false;
+                    break;
                 }
+                written_total += static_cast<size_t>(n);
+            }
+            fflush(fp);
+            fsync(fileno(fp));
+            fclose(fp);
+            if (!write_ok || written_total != content_length) {
+                unlink(tmppath);
+                return;
+            }
+            req.body_file_path = tmppath;
+            req.body_file_size = written_total;
+        } else {
+            req.body = std::move(leftover);
+            if (content_length > req.body.size()) {
+                req.body.reserve(content_length);
+            }
+            while (req.body.size() < content_length && running_.load()) {
+                ssize_t n = recv(cfd, tmp, std::min(sizeof(tmp), content_length - req.body.size()), 0);
+                if (n <= 0) return;
+                req.body.append(tmp, static_cast<size_t>(n));
+            }
+            if (req.body.size() > content_length) {
+                rx_carry = req.body.substr(content_length);
+                req.body.resize(content_length);
             }
         }
-        remove_ws_client(cfd);
-        return;
-    }
 
-    // Read remaining HTTP POST body
-    const size_t max_body = (req.path == "/api/apps/install")
-                                ? (160ULL * 1024ULL * 1024ULL)
-                                : ((req.path == "/api/bootanim/upload")
-                                       ? (24ULL * 1024ULL * 1024ULL)
-                                       : 2097152ULL);
-    if (content_length > max_body) {
-        char ebuf[96];
-        snprintf(ebuf, sizeof(ebuf), "{\"error\":\"file too large (max %llu MB)\"}", max_body / (1024ULL * 1024ULL));
-        HttpResponse too_big = HttpResponse::json(ebuf, 413);
+        HttpResponse resp;
+        if (req.method == "OPTIONS") {
+            resp.status = 204;
+        } else if (req.path.rfind("/api/", 0) == 0 && api_cb_) {
+            resp = api_cb_(req);
+        } else {
+            const auto* asset = web_assets::find(req.path);
+            if (asset) {
+                resp.status = 200;
+                resp.content_type = asset->mime;
+                resp.body.assign(asset->data, asset->data + asset->size);
+            } else {
+                resp = HttpResponse::json("{\"error\":\"not found\"}", 404);
+            }
+        }
+
+        if (!req.body_file_path.empty()) {
+            unlink(req.body_file_path.c_str());
+        }
+
+        const bool keep_open = !client_close && req_idx < 31 && running_.load();
+        std::string hdrs;
+        hdrs.reserve(256);
         char hbuf[512];
         int hlen = snprintf(hbuf, sizeof(hbuf),
                             "HTTP/1.1 %d %s\r\n"
                             "Content-Type: %s\r\n"
                             "Content-Length: %zu\r\n"
                             "Cache-Control: no-store\r\n"
-                            "Connection: close\r\n\r\n",
-                            too_big.status, status_text(too_big.status),
-                            too_big.content_type.c_str(), too_big.body.size());
-        send_all(cfd, hbuf, static_cast<size_t>(hlen));
-        send_all(cfd, too_big.body.data(), too_big.body.size());
-        return;
-    }
-    if (content_length > 262144) {
-        struct timeval long_tv {120, 0};
-        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &long_tv, sizeof(long_tv));
-    }
-    req.body = std::move(leftover);
-    if (content_length > req.body.size()) {
-        req.body.reserve(content_length);
-    }
-    if (content_length > 1048576) {
-        std::vector<char> big_tmp(32768);
-        while (req.body.size() < content_length && running_.load()) {
-            ssize_t n = recv(cfd, big_tmp.data(), std::min(big_tmp.size(), content_length - req.body.size()), 0);
-            if (n <= 0) break;
-            req.body.append(big_tmp.data(), static_cast<size_t>(n));
+                            "Connection: %s\r\n",
+                            resp.status, status_text(resp.status),
+                            resp.content_type.c_str(), resp.body.size(),
+                            keep_open ? "keep-alive" : "close");
+        hdrs.append(hbuf, static_cast<size_t>(hlen));
+        for (const auto& kv : resp.extra_headers) {
+            hdrs += kv.first + ": " + kv.second + "\r\n";
         }
-    } else {
-        while (req.body.size() < content_length && running_.load()) {
-            ssize_t n = recv(cfd, tmp, std::min(sizeof(tmp), content_length - req.body.size()), 0);
-            if (n <= 0) break;
-            req.body.append(tmp, static_cast<size_t>(n));
+        if (keep_open) {
+            hdrs += "Keep-Alive: timeout=15, max=32\r\n";
         }
-    }
-    if (req.body.size() > content_length) req.body.resize(content_length);
-
-    HttpResponse resp;
-    if (req.method == "OPTIONS") {
-        resp.status = 204;
-    } else if (req.path.rfind("/api/", 0) == 0 && api_cb_) {
-        resp = api_cb_(req);
-    } else {
-        const auto* asset = web_assets::find(req.path);
-        if (asset) {
-            resp.status = 200;
-            resp.content_type = asset->mime;
-            resp.body.assign(asset->data, asset->data + asset->size);
-        } else {
-            resp = HttpResponse::json("{\"error\":\"not found\"}", 404);
+        hdrs += "\r\n";
+        if (!send_all(cfd, hdrs.data(), hdrs.size())) return;
+        if (!resp.body.empty()) {
+            if (!send_all(cfd, resp.body.data(), resp.body.size())) return;
         }
-    }
-
-    char hbuf[512];
-    int hlen = snprintf(hbuf, sizeof(hbuf),
-                        "HTTP/1.1 %d %s\r\n"
-                        "Content-Type: %s\r\n"
-                        "Content-Length: %zu\r\n"
-                        "Cache-Control: no-store\r\n"
-                        "Connection: close\r\n\r\n",
-                        resp.status, status_text(resp.status),
-                        resp.content_type.c_str(), resp.body.size());
-    send_all(cfd, hbuf, static_cast<size_t>(hlen));
-    if (!resp.body.empty()) {
-        send_all(cfd, resp.body.data(), resp.body.size());
+        if (!keep_open) return;
     }
 }
 

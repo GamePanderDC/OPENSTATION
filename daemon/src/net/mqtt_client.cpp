@@ -327,13 +327,105 @@ void MqttClient::publish_discovery(const MqttConfig& c) {
         tp["device_class"] = Value::make_str("temperature");
         tp["unit_of_measurement"] = Value::make_str("°C");
         pub_cfg("sensor", "temp", std::move(tp));
+
+        Value jk = Value::make_obj();
+        jk["name"] = Value::make_str("3.5mm Audio Jack");
+        jk["unique_id"] = Value::make_str("openstation_max_jack");
+        jk["state_topic"] = Value::make_str(c.base_topic + "/jack/state");
+        jk["device_class"] = Value::make_str("plug");
+        jk["payload_on"] = Value::make_str("ON");
+        jk["payload_off"] = Value::make_str("OFF");
+        pub_cfg("binary_sensor", "jack", std::move(jk));
+
+        Value np = Value::make_obj();
+        np["name"] = Value::make_str("Now Playing");
+        np["unique_id"] = Value::make_str("openstation_max_now_playing");
+        np["state_topic"] = Value::make_str(c.base_topic + "/media_title/state");
+        np["icon"] = Value::make_str("mdi:music");
+        pub_cfg("sensor", "now_playing", std::move(np));
+
+        Value tm = Value::make_obj();
+        tm["name"] = Value::make_str("Active Timer");
+        tm["unique_id"] = Value::make_str("openstation_max_timer");
+        tm["state_topic"] = Value::make_str(c.base_topic + "/timer/state");
+        tm["icon"] = Value::make_str("mdi:timer-outline");
+        pub_cfg("sensor", "timer", std::move(tm));
+    }
+
+    // 6. Tweeters Gain Number, EQ Preset Select, Night Mode Switch
+    {
+        Value tw = Value::make_obj();
+        tw["name"] = Value::make_str("Tweeters Gain");
+        tw["unique_id"] = Value::make_str("openstation_max_tweeters_vol");
+        tw["state_topic"] = Value::make_str(c.base_topic + "/tweeters_vol/state");
+        tw["command_topic"] = Value::make_str(c.base_topic + "/tweeters_vol/set");
+        tw["min"] = Value::make_int(0);
+        tw["max"] = Value::make_int(255);
+        pub_cfg("number", "tweeters_vol", std::move(tw));
+
+        Value eq = Value::make_obj();
+        eq["name"] = Value::make_str("EQ Preset");
+        eq["unique_id"] = Value::make_str("openstation_max_eq_preset");
+        eq["state_topic"] = Value::make_str(c.base_topic + "/eq_preset/state");
+        eq["command_topic"] = Value::make_str(c.base_topic + "/eq_preset/set");
+        Value eq_opts = Value::make_arr();
+        for (const char* p : {"flat", "balanced", "bass_boost", "vocal", "night", "rock", "electronic", "custom"}) {
+            eq_opts.push(Value::make_str(p));
+        }
+        eq["options"] = std::move(eq_opts);
+        pub_cfg("select", "eq_preset", std::move(eq));
+
+        Value nm = Value::make_obj();
+        nm["name"] = Value::make_str("Night Mode");
+        nm["unique_id"] = Value::make_str("openstation_max_night_mode");
+        nm["state_topic"] = Value::make_str(c.base_topic + "/night_mode/state");
+        nm["command_topic"] = Value::make_str(c.base_topic + "/night_mode/set");
+        nm["payload_on"] = Value::make_str("ON");
+        nm["payload_off"] = Value::make_str("OFF");
+        nm["icon"] = Value::make_str("mdi:weather-night");
+        pub_cfg("switch", "night_mode", std::move(nm));
+    }
+
+    // 7. LED Notification / Alice Say Text Inputs & Transport Buttons
+    {
+        Value nt = Value::make_obj();
+        nt["name"] = Value::make_str("LED Banner Text");
+        nt["unique_id"] = Value::make_str("openstation_max_notify_text");
+        nt["state_topic"] = Value::make_str(c.base_topic + "/notify/state");
+        nt["command_topic"] = Value::make_str(c.base_topic + "/notify/set");
+        nt["max"] = Value::make_int(120);
+        nt["icon"] = Value::make_str("mdi:led-strip-variant");
+        pub_cfg("text", "notify", std::move(nt));
+
+        Value ask = Value::make_obj();
+        ask["name"] = Value::make_str("Ask or Speak via Assistant");
+        ask["unique_id"] = Value::make_str("openstation_max_ask_text");
+        ask["state_topic"] = Value::make_str(c.base_topic + "/ask/state");
+        ask["command_topic"] = Value::make_str(c.base_topic + "/ask/set");
+        ask["max"] = Value::make_int(255);
+        ask["icon"] = Value::make_str("mdi:message-voice");
+        pub_cfg("text", "ask", std::move(ask));
+
+        auto add_btn = [&](const char* id, const char* title, const char* cmd_payload, const char* icon) {
+            Value b = Value::make_obj();
+            b["name"] = Value::make_str(title);
+            b["unique_id"] = Value::make_str(std::string("openstation_max_btn_") + id);
+            b["command_topic"] = Value::make_str(c.base_topic + "/media/set");
+            b["payload_press"] = Value::make_str(cmd_payload);
+            b["icon"] = Value::make_str(icon);
+            pub_cfg("button", id, std::move(b));
+        };
+        add_btn("media_play_pause", "Media Play/Pause", "PLAY_PAUSE", "mdi:play-pause");
+        add_btn("media_next", "Media Next", "NEXT", "mdi:skip-next");
+        add_btn("media_prev", "Media Previous", "PREV", "mdi:skip-previous");
     }
 }
 
 void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int brightness,
                                const std::string& hex_color, bool mic_muted,
                                int woofer_vol, const std::string& route,
-                               double lux, double temp_c, bool jack_plugged) {
+                               double lux, double temp_c, bool jack_plugged,
+                               const MqttExtraState& extra) {
     if (!connected_.load()) return;
     MqttConfig c;
     {
@@ -356,7 +448,10 @@ void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int b
     publish_raw(c.base_topic + "/ring/state", ring.dump(-1), true);
     publish_raw(c.base_topic + "/mute/state", mic_muted ? "ON" : "OFF", true);
     publish_raw(c.base_topic + "/woofer_vol/state", std::to_string(woofer_vol), true);
+    publish_raw(c.base_topic + "/tweeters_vol/state", std::to_string(extra.tweeters_vol), true);
     publish_raw(c.base_topic + "/route/state", route, true);
+    publish_raw(c.base_topic + "/eq_preset/state", extra.eq_preset, true);
+    publish_raw(c.base_topic + "/night_mode/state", extra.night_mode ? "ON" : "OFF", true);
 
     char lbuf[32], tbuf[32];
     snprintf(lbuf, sizeof(lbuf), "%.1f", lux);
@@ -364,6 +459,8 @@ void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int b
     publish_raw(c.base_topic + "/lux/state", lbuf);
     publish_raw(c.base_topic + "/temp/state", tbuf);
     publish_raw(c.base_topic + "/jack/state", jack_plugged ? "ON" : "OFF");
+    publish_raw(c.base_topic + "/media_title/state", extra.now_playing);
+    publish_raw(c.base_topic + "/timer/state", extra.active_timer);
 }
 
 void MqttClient::worker_loop() {

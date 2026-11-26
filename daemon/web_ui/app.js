@@ -97,6 +97,12 @@
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
+  function openPinModal(msg = "") {
+    if ($("pinLoginErr")) $("pinLoginErr").textContent = msg;
+    if ($("pinLoginModal")) $("pinLoginModal").style.display = "flex";
+    setTimeout(() => $("pinLoginInput")?.focus(), 40);
+  }
+
   async function api(path, method = "GET", body = null) {
     const opts = { method, headers: {} };
     if (body !== null) {
@@ -106,6 +112,9 @@
     const res = await fetch(path, opts);
     let data = null;
     try { data = await res.json(); } catch {}
+    if (res.status === 401 && data && data.authRequired) {
+      openPinModal("Требуется авторизация");
+    }
     if (!res.ok) {
       throw new Error((data && (data.message || data.error)) || `HTTP ${res.status}`);
     }
@@ -161,10 +170,28 @@
       };
     }
 
-    if ($("locCity")) {
-      payload.location = {
-        city: $("locCity").value.trim()
+    if ($("locCity") || $("locTimezone")) {
+      payload.location = {};
+      if ($("locCity")) payload.location.city = $("locCity").value.trim();
+      if ($("locTimezone")) payload.location.timezone = $("locTimezone").value.trim();
+    }
+
+    if ($("nightModeEn")) {
+      payload.nightMode = {
+        enabled: $("nightModeEn").checked,
+        startHour: parseInt($("nightStartHour")?.value ?? "23", 10) || 0,
+        endHour: parseInt($("nightEndHour")?.value ?? "7", 10) || 0,
+        assistantVolumeCap: parseInt($("nightVolCap")?.value ?? "35", 10) || 35,
+        dimLeds: $("nightDimLeds") ? $("nightDimLeds").checked : true,
+        quietWakeWord: $("nightQuietWake") ? $("nightQuietWake").checked : true
       };
+    }
+
+    if ($("secAuthEn")) {
+      const sec = { authEnabled: $("secAuthEn").checked };
+      const pin = $("secPin")?.value.trim() || "";
+      if (pin) sec.accessPin = pin;
+      payload.security = sec;
     }
 
     if ($("actShort") || $("rotaryInvert")) {
@@ -594,6 +621,13 @@
       $("btnOtaReinstall").disabled = !!ota.busy;
       $("btnOtaReinstall").style.display = (!ota.updateAvailable && !ota.busy) ? "inline-flex" : "none";
     }
+    if ($("otaCustomBuildNote")) {
+      const cb = !!ota.customBuild;
+      $("otaCustomBuildNote").hidden = !cb;
+      if (cb) {
+        $("otaCustomBuildNote").textContent = "Активна локальная сборка (custom build) — авто-перезапись при совпадении версии отключена.";
+      }
+    }
   }
 
   function syncAssistantNameLabels(name) {
@@ -809,6 +843,16 @@
     applyOtaState(d.ota || {}, d.firmwareVersion);
     applyWifiAdbState(d.wifiAdb || {}, d);
     if (typeof handleMiscRepairState === "function") handleMiscRepairState(d.miscRepair);
+    if ($("nightModeBadge")) {
+      const nmAct = !!d.nightModeActive;
+      const nmEn = !!cfg.nightMode?.enabled;
+      $("nightModeBadge").textContent = nmAct ? "Активен" : (nmEn ? "По расписанию" : "Выкл");
+      $("nightModeBadge").className = "badge " + (nmAct ? "ok" : (nmEn ? "warn" : ""));
+    }
+    if ($("tzCurrentHint")) {
+      const effTz = cfg.location?.timezone || cfg.location?.resolvedTimezone || "";
+      if (effTz) $("tzCurrentHint").textContent = `Часовой пояс: ${effTz}`;
+    }
 
     if (otaPendingRestart && !d.ota?.busy && d.ota?.state !== "restarting") {
       otaPendingRestart = false;
@@ -899,6 +943,36 @@
         $("locCity").value = cfg.location?.city || "";
         $("locCity").placeholder = cfg.location?.resolvedCity
           ? `Автоматически: ${cfg.location.resolvedCity}` : "Автоопределение по IP...";
+      }
+      if ($("locTimezone")) {
+        $("locTimezone").value = cfg.location?.timezone || "";
+      }
+      if ($("tzCurrentHint")) {
+        const effTz = cfg.location?.timezone || cfg.location?.resolvedTimezone || "";
+        $("tzCurrentHint").textContent = effTz ? `Часовой пояс: ${effTz}` : "Часовой пояс: авто";
+      }
+      if (cfg.nightMode) {
+        if ($("nightModeEn")) $("nightModeEn").checked = !!cfg.nightMode.enabled;
+        if ($("nightStartHour")) $("nightStartHour").value = cfg.nightMode.startHour ?? 23;
+        if ($("nightEndHour")) $("nightEndHour").value = cfg.nightMode.endHour ?? 7;
+        if ($("nightVolCap")) $("nightVolCap").value = cfg.nightMode.assistantVolumeCap ?? 35;
+        if ($("nightDimLeds")) $("nightDimLeds").checked = cfg.nightMode.dimLeds !== false;
+        if ($("nightQuietWake")) $("nightQuietWake").checked = cfg.nightMode.quietWakeWord !== false;
+      }
+      if ($("nightModeBadge")) {
+        const nmAct = !!d.nightModeActive;
+        const nmEn = !!cfg.nightMode?.enabled;
+        $("nightModeBadge").textContent = nmAct ? "Активен" : (nmEn ? "По расписанию" : "Выкл");
+        $("nightModeBadge").className = "badge " + (nmAct ? "ok" : (nmEn ? "warn" : ""));
+      }
+      if (cfg.security) {
+        if ($("secAuthEn")) $("secAuthEn").checked = !!cfg.security.authEnabled;
+        if ($("secPin")) {
+          $("secPin").value = "";
+          $("secPin").placeholder = cfg.security.pinSet
+            ? "PIN задан; пустое поле сохраняет текущий PIN"
+            : "Введите новый PIN (мин. 4 символа)";
+        }
       }
 
       if ($("actShort")) $("actShort").value = cfg.input?.actionShort || "assistant";
@@ -1297,6 +1371,13 @@
             $("locCity").value = "";
             $("locCity").placeholder = res.city ? `Автоматически: ${res.city}` : "Автоопределение по IP...";
           }
+          if ($("locTimezone") && res.location) {
+            $("locTimezone").value = res.location.timezone || "";
+          }
+          if ($("tzCurrentHint") && res.location) {
+            const effTz = res.location.timezone || res.location.resolvedTimezone || "";
+            if (effTz) $("tzCurrentHint").textContent = `Часовой пояс: ${effTz}`;
+          }
           if (res.city) {
             showToast(`Определено: ${res.city} (${res.country})`);
           } else {
@@ -1340,7 +1421,8 @@
   [
     "ringColor", "ringSecColor", "ringAutoBrightness",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
-    "eqPreset", "actShort", "actLong", "remoteShort", "remoteLong", "rotaryInvert", "rotaryStep", "locCity",
+    "eqPreset", "actShort", "actLong", "remoteShort", "remoteLong", "rotaryInvert", "rotaryStep", "locCity", "locTimezone",
+    "nightModeEn", "nightStartHour", "nightEndHour", "nightVolCap", "nightDimLeds", "nightQuietWake", "secAuthEn",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astVoice", "astModel",
     "astPrompt", "astWakeEn", "astChime", "astQuickCommands", "astSearch", "astEchoGuard", "astQuietWhisper",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
@@ -3180,7 +3262,7 @@
 
   // ===================== Таймеры и будильники =====================
   const DAY_RU = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
-  const SOUND_RU = { wave: "Моя волна", calm: "Спокойная волна", chime: "Мелодия станции" };
+  const SOUND_RU = { wave: "Моя волна", calm: "Спокойная волна", spotify: "Spotify", chime: "Мелодия станции" };
   let alarmsCache = [];
   let lastTimersSig = "";
 
@@ -3270,8 +3352,12 @@
       del.setAttribute("aria-label", `Удалить будильник ${a.time}`);
       del.textContent = "✕";
       del.addEventListener("click", () => saveAlarms(alarmsCache.filter((_, i) => i !== idx), "Будильник удалён"));
+      const flags = [];
+      if (a.fadeIn) flags.push("плавно");
+      if (a.morningBriefing) flags.push("брифинг");
+      const flagStr = flags.length ? ` · ${flags.join(", ")}` : "";
       row(a.enabled ? "" : "off", a.time || "--:--",
-        `Будильник · ${daysLabel(a.days)} · ${SOUND_RU[a.sound] || "Моя волна"}${a.label ? " · " + a.label : ""}`, [sw, del]);
+        `Будильник · ${daysLabel(a.days)} · ${SOUND_RU[a.sound] || "Моя волна"}${flagStr}${a.label ? " · " + a.label : ""}`, [sw, del]);
     });
   }
 
@@ -3298,8 +3384,15 @@
         const time = $("alTime").value;
         if (!/^\d{2}:\d{2}$/.test(time)) { showToast("Укажите время будильника", true); return; }
         const days = [...document.querySelectorAll("#alDays .seg")].map((b) => b.classList.contains("active"));
-        saveAlarms(alarmsCache.concat([{ time, days, label: $("alLabel").value.trim(), enabled: true, sound: $("alSound").value }]),
-          `Будильник на ${time} · ${daysLabel(days)}`);
+        saveAlarms(alarmsCache.concat([{
+          time,
+          days,
+          label: $("alLabel").value.trim(),
+          enabled: true,
+          sound: $("alSound").value,
+          fadeIn: !!$("alFadeIn")?.checked,
+          morningBriefing: !!$("alBriefing")?.checked
+        }]), `Будильник на ${time} · ${daysLabel(days)}`);
       }
     });
   }
@@ -3736,10 +3829,37 @@
     if (Number.isFinite(height)) frame.style.height = Math.max(280, Math.min(height, 14000)) + "px";
   });
 
+  async function submitPinLogin() {
+    const pin = $("pinLoginInput")?.value || "";
+    if (!pin) return;
+    try {
+      await api("/api/auth/login", "POST", { pin });
+      if ($("pinLoginModal")) $("pinLoginModal").style.display = "none";
+      if ($("pinLoginInput")) $("pinLoginInput").value = "";
+      if ($("pinLoginErr")) $("pinLoginErr").textContent = "";
+      init();
+    } catch (e) {
+      if ($("pinLoginErr")) $("pinLoginErr").textContent = e.message || "Неверный PIN";
+    }
+  }
+  if ($("pinLoginBtn")) $("pinLoginBtn").addEventListener("click", submitPinLogin);
+  if ($("pinLoginInput")) {
+    $("pinLoginInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") submitPinLogin();
+    });
+  }
+
   async function init() {
     let savedTab = null;
     try { savedTab = localStorage.getItem("os_tab"); } catch {}
     switchTab(openSpotifyFromLink ? "music" : (savedTab || "music"));
+    try {
+      const auth = await api("/api/auth/status");
+      if (auth.authEnabled && !auth.authenticated) {
+        openPinModal("");
+        return;
+      }
+    } catch {}
     try {
       const s = await api("/api/status");
       setConn(true);

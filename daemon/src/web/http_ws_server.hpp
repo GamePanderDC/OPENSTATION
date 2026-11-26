@@ -16,15 +16,22 @@ struct HttpRequest {
     std::string path;
     std::string query;
     std::string body;
+    std::string body_file_path;
+    size_t body_file_size = 0;
     std::string host;
     std::string origin;
     std::string content_type;
+    std::string authorization;
+    std::string auth_header;
+    std::string cookie;
+    bool is_loopback = false;
 };
 
 struct HttpResponse {
     int status = 200;
     std::string content_type = "application/json; charset=utf-8";
     std::vector<uint8_t> body;
+    std::vector<std::pair<std::string, std::string>> extra_headers;
 
     static HttpResponse json(const std::string& s, int code = 200) {
         HttpResponse r;
@@ -46,11 +53,12 @@ class HttpWsServer {
 public:
     using ApiHandler = std::function<HttpResponse(const HttpRequest&)>;
     using WsCmdHandler = std::function<void(const std::string& msg)>;
+    using WsAuthHandler = std::function<bool(const HttpRequest&)>;
 
     HttpWsServer() = default;
     ~HttpWsServer();
 
-    bool start(int port, ApiHandler api_cb, WsCmdHandler ws_cb);
+    bool start(int port, ApiHandler api_cb, WsCmdHandler ws_cb, WsAuthHandler ws_auth_cb = {});
     void stop();
 
     void broadcast_ws_text(const std::string& text);
@@ -81,6 +89,7 @@ private:
     int listen_fd_ = -1;
     ApiHandler api_cb_;
     WsCmdHandler ws_cb_;
+    WsAuthHandler ws_auth_cb_;
 
     std::atomic<bool> running_{false};
     std::thread accept_thread_;

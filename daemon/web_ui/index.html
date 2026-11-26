@@ -217,10 +217,14 @@
                 <div id="tmAlarmFields" hidden>
                   <div class="grid-2-tight">
                     <div class="form-row"><label for="alTime">Время</label><input type="time" id="alTime" value="07:30" /></div>
-                    <div class="form-row"><label for="alSound">Звук</label><select id="alSound"><option value="wave">Моя волна</option><option value="calm">Спокойная волна</option><option value="chime">Мелодия станции</option></select></div>
+                    <div class="form-row"><label for="alSound">Звук</label><select id="alSound"><option value="wave">Моя волна</option><option value="calm">Спокойная волна</option><option value="spotify">Spotify</option><option value="chime">Мелодия станции</option></select></div>
                   </div>
                   <div class="days" id="alDays">
                     <button class="seg active" data-day="0" type="button">Пн</button><button class="seg active" data-day="1" type="button">Вт</button><button class="seg active" data-day="2" type="button">Ср</button><button class="seg active" data-day="3" type="button">Чт</button><button class="seg active" data-day="4" type="button">Пт</button><button class="seg" data-day="5" type="button">Сб</button><button class="seg" data-day="6" type="button">Вс</button>
+                  </div>
+                  <div class="grid-2-tight" style="margin:6px 0;">
+                    <div class="form-row toggle-row"><label for="alFadeIn">Плавная громкость</label><input type="checkbox" id="alFadeIn" /></div>
+                    <div class="form-row toggle-row"><label for="alBriefing">Утренний брифинг</label><input type="checkbox" id="alBriefing" /></div>
                   </div>
                   <div class="form-row"><label for="alLabel">Название</label><input type="text" id="alLabel" placeholder="Подъём" /></div>
                 </div>
@@ -457,14 +461,38 @@
             </div>
 
             <div class="form-row">
-              <label>Местоположение (для прогноза погоды)</label>
+              <label>Местоположение и часовой пояс (для погоды и будильников)</label>
               <div class="input-send-row">
                 <input type="text" id="locCity" placeholder="Автоопределение по IP..." />
                 <button class="btn btn-sm" id="btnDetectLocation" type="button">📍 По IP</button>
                 <button class="btn btn-sm" id="btnTestWeather" type="button">☀️ Погода</button>
               </div>
+              <div class="form-row" style="margin-top:8px;">
+                <label for="locTimezone">Часовой пояс</label>
+                <select id="locTimezone">
+                  <option value="">Авто (по выбранному городу или IP)</option>
+                  <option value="Europe/Kaliningrad">Калининград (UTC+2)</option>
+                  <option value="Europe/Moscow">Москва / Краснодар / СПб (UTC+3)</option>
+                  <option value="Europe/Samara">Самара (UTC+4)</option>
+                  <option value="Asia/Yekaterinburg">Екатеринбург (UTC+5)</option>
+                  <option value="Asia/Omsk">Омск (UTC+6)</option>
+                  <option value="Asia/Krasnoyarsk">Красноярск / Новосибирск (UTC+7)</option>
+                  <option value="Asia/Irkutsk">Иркутск (UTC+8)</option>
+                  <option value="Asia/Yakutsk">Якутск (UTC+9)</option>
+                  <option value="Asia/Vladivostok">Владивосток (UTC+10)</option>
+                  <option value="Asia/Magadan">Магадан (UTC+11)</option>
+                  <option value="Asia/Kamchatka">Камчатка (UTC+12)</option>
+                  <option value="Europe/Minsk">Минск (UTC+3)</option>
+                  <option value="Europe/Kyiv">Киев (UTC+2/+3)</option>
+                  <option value="Asia/Almaty">Алматы / Астана (UTC+5)</option>
+                  <option value="Asia/Tashkent">Ташкент (UTC+5)</option>
+                  <option value="Europe/Berlin">Берлин (UTC+1/+2)</option>
+                  <option value="Europe/London">Лондон (UTC+0/+1)</option>
+                  <option value="UTC">UTC</option>
+                </select>
+              </div>
+              <div class="hint" id="tzCurrentHint" style="margin-top:4px;">Часовой пояс: —</div>
               <div class="hint" id="weatherTestResult" style="margin-top:4px;"></div>
-              <div class="hint">Часовой пояс: откройте на ТВ «Настройки → Дата и время». В автоматическом режиме он определяется по IP (VPN может повлиять на результат); для ручного выбора выключите автоматический часовой пояс.</div>
             </div>
 
             <div class="form-row">
@@ -942,6 +970,7 @@
                 <div class="hint" id="otaProgressLabel" style="margin-top:4px;">0%</div>
               </div>
               <div class="hint" id="otaChangelogBox" style="display:none; margin-bottom:10px;"></div>
+              <div class="hint" id="otaCustomBuildNote" hidden style="color:#38bdf8; margin-bottom:10px;"></div>
               <div class="form-row toggle-row">
                 <label>Автоматически проверять обновления</label>
                 <input type="checkbox" id="otaAutoCheck" checked />
@@ -1023,6 +1052,53 @@
                 <button class="btn btn-sm" id="btnStartupShow" type="button">🎇 Стартовое шоу</button>
                 <button class="btn btn-sm btn-danger" id="btnRebootStation" type="button">⏻ Перезагрузить</button>
               </div>
+              <details class="adv-details" id="nightModeDetails">
+                <summary>Ночной режим <span class="badge" id="nightModeBadge">Выкл</span></summary>
+                <div class="adv-details-body">
+                  <div class="form-row toggle-row">
+                    <label for="nightModeEn">Включить расписание ночного режима</label>
+                    <input type="checkbox" id="nightModeEn" />
+                  </div>
+                  <div class="grid-3-tight">
+                    <div class="form-row">
+                      <label for="nightStartHour">Начало (час 0..23)</label>
+                      <input type="number" id="nightStartHour" min="0" max="23" value="23" />
+                    </div>
+                    <div class="form-row">
+                      <label for="nightEndHour">Конец (час 0..23)</label>
+                      <input type="number" id="nightEndHour" min="0" max="23" value="7" />
+                    </div>
+                    <div class="form-row">
+                      <label for="nightVolCap">Лимит громкости (%)</label>
+                      <input type="number" id="nightVolCap" min="10" max="100" value="35" />
+                    </div>
+                  </div>
+                  <div class="grid-2-tight">
+                    <div class="form-row toggle-row">
+                      <label for="nightDimLeds">Приглушать кольцо и экран</label>
+                      <input type="checkbox" id="nightDimLeds" checked />
+                    </div>
+                    <div class="form-row toggle-row">
+                      <label for="nightQuietWake">Строже фильтр ложных срабатываний ночью</label>
+                      <input type="checkbox" id="nightQuietWake" checked />
+                    </div>
+                  </div>
+                </div>
+              </details>
+              <details class="adv-details" id="securityDetails">
+                <summary>Безопасность веб-панели (PIN для LAN)</summary>
+                <div class="adv-details-body">
+                  <div class="form-row toggle-row">
+                    <label for="secAuthEn">Требовать PIN-код для доступа по сети</label>
+                    <input type="checkbox" id="secAuthEn" />
+                  </div>
+                  <div class="form-row">
+                    <label for="secPin">PIN-код или токен</label>
+                    <input type="password" id="secPin" placeholder="Введите новый PIN (мин. 4 символа)" />
+                    <div class="hint">Локальные запросы со самой станции (127.0.0.1) остаются открытыми для работы лаунчера.</div>
+                  </div>
+                </div>
+              </details>
               <details class="adv-details">
                 <summary>Управление кнопкой, кольцом и сервисом</summary>
                 <div class="adv-details-body">
@@ -1600,6 +1676,30 @@
         <div class="wizard-footer">
           <button class="btn btn-sm" id="btnMiscDismiss" type="button">Позже</button>
           <button class="btn btn-accent" id="btnMiscFlashConfirm" type="button" disabled>⚡ Прошить misc и перезагрузить</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="wizard-overlay" id="pinLoginModal" style="display:none; z-index:9999;">
+    <div class="wizard-modal" style="max-width:420px; width:92%;">
+      <div class="wizard-header">
+        <div class="wizard-brand">
+          <div class="logo-dot"></div>
+          <div>
+            <h2>OpenStation Max — Вход</h2>
+            <div class="sub">Панель защищена PIN-кодом локальной сети</div>
+          </div>
+        </div>
+      </div>
+      <div style="padding:18px;">
+        <div class="form-row">
+          <label for="pinLoginInput">Введите PIN-код</label>
+          <input type="password" id="pinLoginInput" placeholder="••••" autocomplete="current-password" />
+        </div>
+        <div class="hint" id="pinLoginErr" style="color:#f87171; min-height:18px;"></div>
+        <div class="btn-row" style="margin-top:12px;">
+          <button class="btn btn-accent" id="pinLoginBtn" type="button" style="width:100%;">Войти</button>
         </div>
       </div>
     </div>

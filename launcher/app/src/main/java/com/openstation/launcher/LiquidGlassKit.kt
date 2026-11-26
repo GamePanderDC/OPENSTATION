@@ -389,10 +389,12 @@ object LiquidGlassKit {
                 isSelectedState = sel
                 cachedStateKey = -1
                 invalidateSelf()
-                // Repaint the backdrop under translucent glass when focus changes.
-                // On the station's renderer, updating only the child can leave the
-                // previous translucent fill composited over the next frame.
-                if (anchorView.isAttachedToWindow) anchorView.rootView.invalidate()
+                if (anchorView.isAttachedToWindow) {
+                    anchorView.invalidate()
+                    (anchorView.parent as? View)?.invalidate(
+                        anchorView.left, anchorView.top, anchorView.right, anchorView.bottom
+                    )
+                }
                 return true
             }
             return false

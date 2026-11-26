@@ -39,6 +39,8 @@ struct AAudioApi {
     void (*builder_setSharingMode)(AAudioStreamBuilder*, aaudio_sharing_mode_t) = nullptr;
     void (*builder_setPerformanceMode)(AAudioStreamBuilder*, aaudio_performance_mode_t) = nullptr;
     void (*builder_setInputPreset)(AAudioStreamBuilder*, aaudio_input_preset_t) = nullptr;
+    void (*builder_setUsage)(AAudioStreamBuilder*, int32_t) = nullptr;
+    void (*builder_setContentType)(AAudioStreamBuilder*, int32_t) = nullptr;
     aaudio_result_t (*builder_openStream)(AAudioStreamBuilder*, AAudioStream**) = nullptr;
     aaudio_result_t (*stream_close)(AAudioStream*) = nullptr;
     aaudio_result_t (*stream_requestStart)(AAudioStream*) = nullptr;
@@ -84,6 +86,8 @@ struct AAudioApi {
             load_sym(stream_getChannelCount, "AAudioStream_getChannelCount") &&
             load_sym(stream_getFormat, "AAudioStream_getFormat");
         load_sym(builder_setInputPreset, "AAudioStreamBuilder_setInputPreset", false);
+        load_sym(builder_setUsage, "AAudioStreamBuilder_setUsage", false);
+        load_sym(builder_setContentType, "AAudioStreamBuilder_setContentType", false);
         load_sym(convertResultToText, "AAudio_convertResultToText", false);
         return ok;
     }
@@ -242,8 +246,9 @@ bool AudioEngine::start(const AudioConfig& cfg, Pcm16kCallback pcm_cb, SpectrumC
     hp_mic_.reset();
     hp_ref_.reset();
     agc_gain_ = 1.0f;
-    agc_noise_floor_ = 55.0f;
+    agc_noise_floor_ = 95.0f;
     agc_hold_frames_ = 0;
+    agc_speech_consec_ = 0;
     cap_warmup_frames_ = 24;
     clean_buf_.reserve(1024 * 16);
     f48_buf_.reserve(1024);
@@ -487,7 +492,8 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             --cap_warmup_frames_;
             std::fill(out_batch_buf_.begin(), out_batch_buf_.end(), 0);
             if (cap_warmup_frames_ == 1) {
-                agc_noise_floor_ = std::clamp(raw_rms, 18.0f, 350.0f);
+                const bool is_vqe_init = (tracked_ch <= 2);
+                agc_noise_floor_ = std::clamp(raw_rms, is_vqe_init ? 70.0f : 18.0f, is_vqe_init ? 155.0f : 350.0f);
             }
         } else {
             const float sens_norm = std::clamp(cfg_copy.mic_sensitivity, 10, 100) / 100.0f;
@@ -496,47 +502,71 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             const float min_gain = 0.50f;
             const float max_gain = is_raw_multi ? (8.0f + sens_norm * 24.0f) :
                                    is_vqe       ? vqe_max_speech_gain(sens_norm) :
-                                                  (1.8f + sens_norm * 5.0f);
-            const float target_rms = is_vqe ? (850.0f + sens_norm * 350.0f) :
-                                              (1800.0f + sens_norm * 800.0f);
-            const float idle_noise_cap = is_vqe ? (60.0f + sens_norm * 40.0f) :
-                                                  (120.0f + sens_norm * 100.0f);
+                                                  (2.4f + sens_norm * 5.0f);
+            const float target_rms = is_vqe ? (2100.0f + sens_norm * 800.0f) :
+                                              (2200.0f + sens_norm * 1000.0f);
+            const float idle_noise_cap = is_vqe ? (140.0f + sens_norm * 40.0f) :
+                                                  (115.0f + sens_norm * 95.0f);
+            const float min_noise_floor = is_vqe ? 70.0f : 15.0f;
+            const float max_noise_floor = is_vqe ? (155.0f + sens_norm * 40.0f) : 550.0f;
+            const bool playback_or_tail = is_playback_or_tail_active(140);
 
-            // Track idle ambient room floor slowly (never chase active speech or playback residual upward)
-            if (raw_rms < agc_noise_floor_ * 2.2f + 15.0f &&
-                (!use_aec || raw_rms < agc_noise_floor_)) {
-                float nf_rate = (raw_rms < agc_noise_floor_) ? 0.08f : 0.015f;
+            // Track idle ambient room floor slowly (never chase active speech, TTS, or playback residual upward)
+            if (raw_rms < agc_noise_floor_) {
                 agc_noise_floor_ = std::clamp(
-                    agc_noise_floor_ * (1.0f - nf_rate) + raw_rms * nf_rate,
-                    15.0f, 1200.0f);
+                    agc_noise_floor_ * 0.96f + raw_rms * 0.04f,
+                    min_noise_floor, max_noise_floor);
+            } else if (!playback_or_tail && !use_aec &&
+                       raw_rms < agc_noise_floor_ * 1.40f + 10.0f) {
+                agc_noise_floor_ = std::clamp(
+                    agc_noise_floor_ * 0.992f + raw_rms * 0.008f,
+                    min_noise_floor, max_noise_floor);
+            } else if (is_vqe && agc_noise_floor_ > max_noise_floor) {
+                agc_noise_floor_ = agc_noise_floor_ * 0.92f + max_noise_floor * 0.08f;
+            } else if (is_vqe && agc_noise_floor_ < min_noise_floor) {
+                agc_noise_floor_ = min_noise_floor;
             }
 
             float ready_gain = std::clamp(
                 idle_noise_cap / std::max(agc_noise_floor_, 18.0f),
-                is_raw_multi ? 2.5f : (is_vqe ? 0.85f : 1.2f),
+                is_raw_multi ? 2.5f : (is_vqe ? 1.45f : 1.2f),
                 is_vqe ? vqe_idle_gain_cap(sens_norm) : max_gain * 0.75f);
 
             float speech_trig = is_vqe ? vqe_speech_trigger(agc_noise_floor_, sens_norm)
                                        : agc_noise_floor_ * (1.18f - sens_norm * 0.12f) + 5.0f;
-            bool speech_present = (raw_rms > speech_trig);
+            bool raw_above_trig = (raw_rms > speech_trig);
+            if (raw_above_trig) {
+                agc_speech_consec_ = std::min(agc_speech_consec_ + 1, 10);
+            } else {
+                agc_speech_consec_ = 0;
+            }
+            bool speech_present = is_vqe
+                ? (!playback_or_tail && agc_speech_consec_ >= 2)
+                : raw_above_trig;
 
             float prev_gain = agc_gain_;
             if (speech_present) {
                 float desired = std::clamp(target_rms / std::max(raw_rms, 25.0f), min_gain, max_gain);
-                float alpha = (desired < agc_gain_) ? 0.45f : 0.40f; // fast responsive attack
+                float alpha = is_vqe
+                    ? ((desired < agc_gain_) ? 0.30f : 0.32f)
+                    : ((desired < agc_gain_) ? 0.45f : 0.40f);
                 agc_gain_ = agc_gain_ * (1.0f - alpha) + desired * alpha;
-                agc_hold_frames_ = 25; // ~500 ms hold across syllable/word gaps
+                agc_hold_frames_ = is_vqe ? 16 : 25; // preserve syllable & trailing word gain
+            } else if (is_vqe && playback_or_tail) {
+                // Keep AGC at ready_gain during TTS/media playback so residual echo is never boosted.
+                agc_hold_frames_ = 0;
+                agc_gain_ = agc_gain_ * 0.80f + ready_gain * 0.20f;
             } else if (agc_hold_frames_ > 0) {
                 --agc_hold_frames_;
-                agc_gain_ = agc_gain_ * 0.98f + ready_gain * 0.02f;
+                agc_gain_ = agc_gain_ * 0.96f + ready_gain * 0.04f;
             } else {
-                agc_gain_ = agc_gain_ * 0.91f + ready_gain * 0.09f;
+                agc_gain_ = agc_gain_ * 0.85f + ready_gain * 0.15f;
             }
             agc_gain_ = std::clamp(agc_gain_, min_gain, max_gain);
 
-            // Gentle sub-floor expander ONLY in true idle silence well below speech trig
+            // Gentle sub-floor expander ONLY for raw multi-ch capture (VQE already applies hardware NS).
             float ns_mul = 1.0f;
-            if (cfg_copy.ns_enable && !speech_present && agc_hold_frames_ == 0) {
+            if (cfg_copy.ns_enable && !is_vqe && !speech_present && agc_hold_frames_ == 0) {
                 float ratio = raw_rms / std::max(agc_noise_floor_ * 1.15f, 15.0f);
                 ns_mul = std::clamp(0.80f + 0.20f * ratio, 0.80f, 1.0f);
             }
@@ -778,8 +808,9 @@ void AudioEngine::run_alsa_capture_session(int retry_after_seconds) {
     hp_mic_.reset();
     hp_ref_.reset();
     agc_gain_ = 1.0f;
-    agc_noise_floor_ = 55.0f;
+    agc_noise_floor_ = 95.0f;
     agc_hold_frames_ = 0;
+    agc_speech_consec_ = 0;
     cap_warmup_frames_ = 48; // ~1.02 s for ch[0,2,4] PDM DC offset transient to settle
     aec_.reset(true);
     aec_hangover_ = 0;
@@ -930,6 +961,7 @@ void AudioEngine::capture_loop() {
         agc_gain_ = 1.0f;
         agc_noise_floor_ = 120.0f;
         agc_hold_frames_ = 0;
+        agc_speech_consec_ = 0;
         cap_warmup_frames_ = 25; // ~0.50 s skip HAL initial transient spike
         aec_.reset(true);
         aec_hangover_ = 0;
@@ -1049,10 +1081,10 @@ bool AudioEngine::is_playback_or_tail_active(int tail_ms) const {
 }
 
 void AudioEngine::play_wake_chime() {
-    // Crisp 2-note ascending tone (~180 ms @ 48 kHz)
+    // Crisp, short 2-note ascending tone (~115 ms @ 48 kHz) to signal listening without colliding with speech
     const int sr = 48000;
-    const int n1 = sr * 75 / 1000;
-    const int n2 = sr * 105 / 1000;
+    const int n1 = sr * 50 / 1000;
+    const int n2 = sr * 65 / 1000;
     const int total = n1 + n2;
     std::vector<int16_t> pcm(static_cast<size_t>(total) * 2);
     double phase = 0.0;
@@ -1062,9 +1094,9 @@ void AudioEngine::play_wake_chime() {
         int local = (i < n1) ? i : (i - n1);
         int seg_len = (i < n1) ? n1 : n2;
         double env = 1.0;
-        if (local < 240) env = local / 240.0;
-        else if (local > seg_len - 480) env = std::max(0.0, (seg_len - local) / 480.0);
-        int16_t v = static_cast<int16_t>(std::sin(phase) * env * 5000.0);
+        if (local < 192) env = local / 192.0;
+        else if (local > seg_len - 384) env = std::max(0.0, (seg_len - local) / 384.0);
+        int16_t v = static_cast<int16_t>(std::sin(phase) * env * 3600.0);
         pcm[i * 2] = v;
         pcm[i * 2 + 1] = v;
     }
@@ -1265,6 +1297,8 @@ void AudioEngine::playback_loop() {
         g_aa.builder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
         g_aa.builder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
         g_aa.builder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
+        if (g_aa.builder_setUsage) g_aa.builder_setUsage(b, 16);       // AAUDIO_USAGE_ASSISTANT
+        if (g_aa.builder_setContentType) g_aa.builder_setContentType(b, 1); // AAUDIO_CONTENT_TYPE_SPEECH
 
         AAudioStream* out_s = nullptr;
         aaudio_result_t r = g_aa.builder_openStream(b, &out_s);

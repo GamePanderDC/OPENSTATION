@@ -1668,7 +1668,11 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
         btnHomeOpen = makeTextIconPill(R.drawable.ic_open_external, "Полный плеер", gold = false) {
-            launchYandexMusic()
+            if (latestMusicSnap.sourceType == "spotify") {
+                launchSpotifyApp()
+            } else {
+                launchYandexMusic()
+            }
         }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
         }
@@ -3260,12 +3264,28 @@ class MainActivity : Activity() {
                             tvStationTelemetry.text = telStr
                         }
                         val svcSnap = StationAudioService.instance?.musicPlayer?.getSnapshot()
-                        if (svcSnap != null) {
-                            if (svcSnap.seq != latestMusicSnap.seq || svcSnap.playing != latestMusicSnap.playing) {
-                                renderMusicSnapshot(svcSnap)
+                        val daemonSnap = daemonMusic?.let { YmPlayerSnapshot.fromJson(it) }
+                        val preferSpotify = daemonSnap != null && daemonSnap.sourceType == "spotify" &&
+                            (daemonSnap.playing || svcSnap == null || !svcSnap.playing ||
+                                (daemonSnap.paused && svcSnap.currentTrack == null))
+                        val nextMusicSnap = when {
+                            preferSpotify -> daemonSnap
+                            svcSnap != null -> svcSnap
+                            daemonSnap != null && daemonSnap.seq > 0L -> daemonSnap
+                            else -> null
+                        }
+                        if (nextMusicSnap != null) {
+                            val changed = nextMusicSnap.seq != latestMusicSnap.seq ||
+                                nextMusicSnap.playing != latestMusicSnap.playing ||
+                                nextMusicSnap.paused != latestMusicSnap.paused ||
+                                nextMusicSnap.sourceType != latestMusicSnap.sourceType ||
+                                nextMusicSnap.positionMs != latestMusicSnap.positionMs ||
+                                nextMusicSnap.currentTrack?.id != latestMusicSnap.currentTrack?.id ||
+                                nextMusicSnap.currentTrack?.title != latestMusicSnap.currentTrack?.title ||
+                                nextMusicSnap.currentTrack?.liked != latestMusicSnap.currentTrack?.liked
+                            if (changed) {
+                                renderMusicSnapshot(nextMusicSnap)
                             }
-                        } else if (daemonMusic != null && daemonMusic.optLong("seq", 0L) > 0L) {
-                            renderMusicSnapshot(YmPlayerSnapshot.fromJson(daemonMusic))
                         }
                         applyOtaUi(daemonOta)
                         miscRepairHelper.handleDaemonState(miscRepairObj)
@@ -3460,6 +3480,8 @@ class MainActivity : Activity() {
         val chipText = if (tr != null) {
             val prefix = if (snap.playing) "♫ " else "❚❚ "
             "$prefix${tr.artists} — ${tr.title}"
+        } else if (snap.sourceType == "spotify") {
+            "Spotify Connect"
         } else {
             "Яндекс Музыка · Моя волна"
         }
@@ -3481,6 +3503,10 @@ class MainActivity : Activity() {
                 err.isNotBlank() -> {
                     tvHomeAuthBadge.text = "⚠ $errClean"
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#FCA5A5"))
+                }
+                snap.sourceType == "spotify" -> {
+                    tvHomeAuthBadge.text = if (snap.playing) "● Spotify Connect" else "❚❚ Spotify Connect"
+                    tvHomeAuthBadge.setTextColor(Color.parseColor("#86EFAC"))
                 }
                 snap.buffering -> {
                     tvHomeAuthBadge.text = "Загрузка потока..."
@@ -3569,6 +3595,17 @@ class MainActivity : Activity() {
     }
 
     private fun sendMusicAction(action: String) {
+        if (latestMusicSnap.sourceType == "spotify") {
+            val effAct = if (action == "LIKE" && latestMusicSnap.currentTrack?.liked == true) "DISLIKE" else action
+            Thread {
+                val body = JSONObject()
+                    .put("cmd", "music_action")
+                    .put("action", effAct)
+                    .toString()
+                httpPostJson("http://127.0.0.1:8080/api/music/command", body)
+            }.start()
+            return
+        }
         val p = StationAudioService.instance?.musicPlayer
         if (p != null) {
             when (action) {
@@ -3580,6 +3617,23 @@ class MainActivity : Activity() {
             return
         }
         sendMusicServiceCmd("action", action)
+    }
+
+    private fun launchSpotifyApp(sourceView: View? = null) {
+        launchWithGlassTransition(sourceView) {
+            try {
+                val launch = packageManager.getLaunchIntentForPackage("com.spotify.tv.android")
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    startActivity(launch)
+                    overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+                } else {
+                    Toast.makeText(this, "Spotify TV не установлен", Toast.LENGTH_SHORT).show()
+                }
+            } catch (t: Throwable) {
+                Toast.makeText(this, "Не удалось открыть Spotify: ${t.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun launchYandexMusic(sourceView: View? = null) {

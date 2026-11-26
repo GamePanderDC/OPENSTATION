@@ -451,8 +451,9 @@ class YandexMusicApi(private val context: Context) {
             Log.w(TAG, "search/instant/mixed failed: ${t.message}")
         }
 
-        // Fallback: classic /search?type=track
-        if (out.isEmpty()) {
+        // Fallback: classic /search?type=track when instant search returned nothing or nothing relevant
+        val hasRelevant = out.any { YandexSearchMatcher.matchesQuery(it.title, it.artists, cleanQ) }
+        if (out.isEmpty() || !hasRelevant) {
             try {
                 val url = "/search?text=$encQ&type=track&page=0&pageSize=$limit"
                 val r = request(url, "GET")
@@ -471,7 +472,7 @@ class YandexMusicApi(private val context: Context) {
             }
         }
 
-        return out
+        return YandexSearchMatcher.sortByRelevance(out, cleanQ)
     }
 
     fun getChartTracks(): Pair<String, List<YmTrack>> {

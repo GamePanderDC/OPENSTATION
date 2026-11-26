@@ -336,7 +336,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     private fun applyPlayerVolumeLocked() {
         val mp = mediaPlayer ?: return
-        val g = (if (assistantDucked) 0.16f else 1.0f) * (if (focusDucked) 0.25f else 1.0f)
+        val g = minOf(if (assistantDucked) 0.16f else 1.0f, if (focusDucked) 0.25f else 1.0f)
         try {
             mp.setVolume(g, g)
         } catch (_: Throwable) {}
@@ -430,7 +430,7 @@ class YandexMusicPlayer(private val context: Context) {
             emitSnapshot(forceDaemon = true)
             try {
                 val tracks = api.searchTracks(q, limit = 25)
-                if (tracks.isEmpty()) {
+                if (tracks.isEmpty() || !YandexSearchMatcher.matchesQuery(tracks[0].title, tracks[0].artists, q)) {
                     throw Exception("По запросу «$q» ничего не найдено")
                 }
                 synchronized(lock) {

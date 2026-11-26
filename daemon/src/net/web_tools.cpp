@@ -360,6 +360,40 @@ std::string detect_timezone_by_ip(const std::atomic<bool>* abort_req) {
     return id && id->is_str() ? trim_ws(id->as_str()) : "";
 }
 
+GeoLocationResult geocode_city_info(const std::string& city, const std::atomic<bool>* abort_req) {
+    GeoLocationResult out;
+    std::string c = trim_ws(city);
+    if (c.empty()) {
+        out.error = "city is empty";
+        return out;
+    }
+    HttpClientRequest geo_req;
+    geo_req.url = "https://geocoding-api.open-meteo.com/v1/search?name=" + url_encode(c) +
+                  "&count=1&language=ru&format=json";
+    geo_req.timeout_ms = 5500;
+    geo_req.abort_req = abort_req;
+    HttpClientResponse geo_r = http_perform(geo_req);
+    json::Value geo_doc;
+    if (!geo_r.ok || geo_r.status_code != 200 || !json::Parser::parse(geo_r.body, geo_doc)) {
+        out.error = geo_r.error.empty() ? "Geocoding unreachable" : geo_r.error;
+        return out;
+    }
+    const auto* g_arr = geo_doc.get("results");
+    if (!g_arr || !g_arr->is_arr() || g_arr->arr_val.empty()) {
+        out.error = "City not found: " + c;
+        return out;
+    }
+    const auto& g0 = g_arr->arr_val[0];
+    out.ok = true;
+    out.lat = g0.get("latitude") ? g0.get("latitude")->as_double(0.0) : 0.0;
+    out.lon = g0.get("longitude") ? g0.get("longitude")->as_double(0.0) : 0.0;
+    out.city = g0.get("name") ? trim_ws(g0.get("name")->as_str(c)) : c;
+    out.country = g0.get("country") ? trim_ws(g0.get("country")->as_str()) : "";
+    out.region = g0.get("admin1") ? trim_ws(g0.get("admin1")->as_str()) : "";
+    out.timezone = g0.get("timezone") ? trim_ws(g0.get("timezone")->as_str()) : "";
+    return out;
+}
+
 GeoLocationResult detect_location_by_ip(const std::atomic<bool>* abort_req) {
     GeoLocationResult out;
     // Provider 1: ip-api.com (fast JSON with Russian city names)
@@ -610,29 +644,16 @@ json::Value tool_get_weather(const std::string& city,
     std::string rcountry;
 
     if (lat == 0.0 && lon == 0.0) {
-        HttpClientRequest geo_req;
-        geo_req.url = "https://geocoding-api.open-meteo.com/v1/search?name=" + url_encode(c) +
-                      "&count=1&language=ru&format=json";
-        geo_req.timeout_ms = 5500;
-        geo_req.abort_req = abort_req;
-        HttpClientResponse geo_r = http_perform(geo_req);
-        json::Value geo_doc;
-        if (!geo_r.ok || geo_r.status_code != 200 || !json::Parser::parse(geo_r.body, geo_doc)) {
+        GeoLocationResult g = geocode_city_info(c, abort_req);
+        if (!g.ok) {
             res["ok"] = Value::make_bool(false);
-            res["error"] = Value::make_str("Weather providers unreachable: " + geo_r.error);
+            res["error"] = Value::make_str(g.error.empty() ? ("City not found: " + c) : g.error);
             return res;
         }
-        const auto* g_arr = geo_doc.get("results");
-        if (!g_arr || !g_arr->is_arr() || g_arr->arr_val.empty()) {
-            res["ok"] = Value::make_bool(false);
-            res["error"] = Value::make_str("City not found: " + c);
-            return res;
-        }
-        const auto& g0 = g_arr->arr_val[0];
-        lat = g0.get("latitude") ? g0.get("latitude")->as_double(55.7558) : 55.7558;
-        lon = g0.get("longitude") ? g0.get("longitude")->as_double(37.6176) : 37.6176;
-        rname = g0.get("name") ? g0.get("name")->as_str(c) : c;
-        rcountry = g0.get("country") ? g0.get("country")->as_str() : "";
+        lat = g.lat;
+        lon = g.lon;
+        rname = g.city;
+        rcountry = g.country;
     }
 
     char met_url[192];

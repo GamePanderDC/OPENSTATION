@@ -21,4 +21,12 @@ int main() {
     assert(openstation::normalize_device_power_action("wake") == "screen_wake");
     assert(openstation::normalize_device_power_action("sleep") == "screen_sleep");
     assert(openstation::normalize_device_power_action("reboot") == "reboot");
+    assert(openstation::should_reject_timer_without_context("10", ""));
+    assert(openstation::should_reject_timer_without_context("на 10", ""));
+    assert(openstation::should_reject_timer_without_context("громкость на 10", ""));
+    assert(!openstation::should_reject_timer_without_context("поставь таймер на 10 минут", ""));
+    assert(!openstation::should_reject_timer_without_context("засеки 5 минут", ""));
+    assert(!openstation::should_reject_timer_without_context("10 секунд", ""));
+    assert(!openstation::should_reject_timer_without_context("10", "на сколько поставить таймер?"));
+    assert(!openstation::should_reject_timer_without_context("", ""));
 }

@@ -250,6 +250,25 @@ data class YmPlayerSnapshot(
                 fullName = o.optString("userName", ""),
                 hasPlus = o.optBoolean("hasPlus", false)
             )
+            val nestedTrack = YmTrack.fromSnapshotJson(o.optJSONObject("currentTrack"))
+            val flatTitle = o.optString("title", "").trim()
+            val flatArtist = o.optString("artist", "").trim()
+            val flatTrackId = o.optString("trackId", "").trim()
+            val flatTrack = if (nestedTrack == null && (flatTitle.isNotEmpty() || flatTrackId.isNotEmpty())) {
+                YmTrack(
+                    id = flatTrackId.ifBlank { "ext_cur" },
+                    realId = flatTrackId.ifBlank { "ext_cur" },
+                    title = flatTitle.ifBlank { "Без названия" },
+                    artists = flatArtist.ifBlank { o.optString("sourceLabel", "Spotify") },
+                    album = o.optString("album", "").trim(),
+                    albumId = "",
+                    coverUri = o.optString("coverUrl", "").trim(),
+                    durationMs = o.optLong("durationMs", 0L),
+                    liked = o.optBoolean("liked", false)
+                )
+            } else {
+                nestedTrack
+            }
             return YmPlayerSnapshot(
                 playing = o.optBoolean("playing", false),
                 paused = o.optBoolean("paused", false),
@@ -260,7 +279,7 @@ data class YmPlayerSnapshot(
                 waveMood = o.optString("waveMood", "any"),
                 quality = o.optString("quality", "normal"),
                 codecLabel = o.optString("codecLabel", ""),
-                currentTrack = YmTrack.fromSnapshotJson(o.optJSONObject("currentTrack")),
+                currentTrack = flatTrack,
                 positionMs = o.optLong("positionMs", 0L),
                 durationMs = o.optLong("durationMs", 0L),
                 queueSize = o.optInt("queueSize", 0),

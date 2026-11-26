@@ -13,6 +13,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.provider.Settings
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
@@ -97,6 +99,8 @@ class StationAudioService : Service() {
     @Volatile
     private var initialMusicPushed = false
     private lateinit var audioManager: AudioManager
+    private val assistantDuckLock = Any()
+    private var assistantDuckFocusReq: AudioFocusRequest? = null
     lateinit var musicPlayer: YandexMusicPlayer
         private set
     private var udpSocket: DatagramSocket? = null
@@ -301,6 +305,7 @@ class StationAudioService : Service() {
         try { udpSocket?.close() } catch (_: Throwable) {}
         try { specUdpSocket?.close() } catch (_: Throwable) {}
         specUdpSocket = null
+        setAssistantDuck(false)
         try { musicPlayer.release() } catch (_: Throwable) {}
         releaseEffects()
         try { visualizer?.release() } catch (_: Throwable) {}
@@ -607,7 +612,7 @@ class StationAudioService : Service() {
                 }
                 "music_duck" -> {
                     val duck = obj.optBoolean("duck", false)
-                    musicPlayer.setDuck(duck)
+                    setAssistantDuck(duck)
                 }
                 "music_action" -> {
                     val act = obj.optString("action", "")
@@ -635,6 +640,39 @@ class StationAudioService : Service() {
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Bad UDP command: ${t.message}")
+        }
+    }
+
+    private fun setAssistantDuck(duck: Boolean) {
+        musicPlayer.setDuck(duck)
+        synchronized(assistantDuckLock) {
+            try {
+                if (duck) {
+                    if (assistantDuckFocusReq == null) {
+                        val attrs = AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                            .setAudioAttributes(attrs)
+                            .setWillPauseWhenDucked(false)
+                            .setOnAudioFocusChangeListener { }
+                            .build()
+                        if (audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                            assistantDuckFocusReq = req
+                        }
+                    }
+                } else {
+                    assistantDuckFocusReq?.let { req ->
+                        audioManager.abandonAudioFocusRequest(req)
+                    }
+                    assistantDuckFocusReq = null
+                }
+                Unit
+            } catch (t: Throwable) {
+                Log.w(TAG, "Assistant AudioFocus duck($duck) failed: ${t.message}")
+                Unit
+            }
         }
     }
 

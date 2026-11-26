@@ -717,6 +717,7 @@ void OtaManager::refresh_local_hashes_locked() {
     local_bootanim_sha_ = compute_file_sha256(kBootAnimSystemPath, &local_bootanim_size_);
     if (local_bootanim_sha_.empty()) local_bootanim_size_ = 0;
 
+    std::string local_manifest_daemon_sha;
     std::string local_manifest_bootanim_sha;
     std::string raw;
     if (read_file_bytes(kLocalManifestPath, raw)) {
@@ -726,6 +727,12 @@ void OtaManager::refresh_local_hashes_locked() {
                 installed_build_time_ = bt->as_str();
             }
             if (const auto* files = mv.get("files"); files && files->is_obj()) {
+                if (const auto* dm = files->get("daemon"); dm && dm->is_obj()) {
+                    if (const auto* sh = dm->get("sha256"); sh && sh->is_str()) {
+                        std::string h = to_lower_hex(sh->as_str());
+                        if (is_valid_sha256_hex(h)) local_manifest_daemon_sha = h;
+                    }
+                }
                 if (const auto* ln = files->get("launcher"); ln && ln->is_obj()) {
                     if (const auto* sh = ln->get("sha256"); sh && sh->is_str()) {
                         std::string h = to_lower_hex(sh->as_str());
@@ -793,6 +800,9 @@ void OtaManager::refresh_local_hashes_locked() {
     } else {
         bootanim_mode_ = "custom";
     }
+    custom_build_ = (access("/data/local/openstation/.custom_build", F_OK) == 0) ||
+                    (!local_manifest_daemon_sha.empty() && !local_daemon_sha_.empty() &&
+                     local_daemon_sha_ != local_manifest_daemon_sha);
 }
 
 void OtaManager::start(const std::string& current_version,
@@ -1013,6 +1023,7 @@ json::Value OtaManager::get_status_json() const {
     o["progressText"] = Value::make_str(progress_text_);
     o["error"] = Value::make_str(error_);
     o["lastCheckEpoch"] = Value::make_int(last_check_epoch_);
+    o["customBuild"] = Value::make_bool(custom_build_);
     o["localDaemonSha8"] = Value::make_str(local_daemon_sha_.size() >= 8 ? local_daemon_sha_.substr(0, 8) : "");
 
     Value arr = Value::make_arr();
@@ -1187,7 +1198,9 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
             changed.push_back("bootanimation");
         }
 
-        // Only signal updateAvailable if GitHub version >= installed version (no spurious downgrades)
+        refresh_local_hashes_locked();
+        // Only signal updateAvailable automatically when a newer semver releases,
+        // or on same-version hash change when NOT running a local custom/patched build.
         bool avail = false;
         if (cmp > 0) {
             avail = true;
@@ -1197,7 +1210,7 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
                     changed.push_back("bootanimation");
                 }
             }
-        } else if (cmp == 0 && !changed.empty()) {
+        } else if (cmp == 0 && !changed.empty() && !custom_build_) {
             avail = true;
         }
 
@@ -1213,7 +1226,6 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
         changed_components_ = std::move(changed);
         update_available_ = avail;
         last_check_epoch_ = static_cast<int64_t>(std::time(nullptr));
-        refresh_local_hashes_locked();
     }
 
     return true;
@@ -1845,6 +1857,55 @@ BootAnimOpResult OtaManager::apply_uploaded_bootanimation(const void* data, size
         write_file_atomic(kBootAnimCustomShaPath, sha.data(), sha.size(), 0644);
     }
 
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg_.sync_bootanimation = false;
+        refresh_local_hashes_locked();
+    }
+    emit_status();
+    return {true, "Своя заставка установлена! Будет показана при следующей перезагрузке."};
+}
+
+BootAnimOpResult OtaManager::apply_uploaded_bootanimation_file(const std::string& path) {
+    int64_t fsz = 0;
+    std::string sha = compute_file_sha256(path, &fsz);
+    if (sha.empty() || fsz <= 0 || fsz > static_cast<int64_t>(kMaxBootAnimBytes)) {
+        return {false, "Некорректный размер или не удалось прочитать архив заставки"};
+    }
+    std::string bytes;
+    if (!read_file_bytes(path, bytes, static_cast<size_t>(kMaxBootAnimBytes) + 1) || bytes.empty()) {
+        return {false, "Не удалось прочитать файл заставки"};
+    }
+    std::string val_err;
+    if (!validate_bootanimation_zip_bytes(bytes.data(), bytes.size(), val_err)) {
+        return {false, val_err};
+    }
+    bytes.clear();
+    bytes.shrink_to_fit();
+
+    std::lock_guard<std::mutex> blk(bootanim_mu_);
+    std::string os_sha;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        os_sha = remote_bootanim_.sha256;
+    }
+    if (os_sha.empty()) {
+        std::string rec;
+        if (read_file_bytes(kBootAnimOpenStationShaPath, rec, 128)) {
+            rec = to_lower_hex(rec);
+            if (is_valid_sha256_hex(rec)) os_sha = rec;
+        }
+    }
+    ensure_stock_bootanim_backup(os_sha, "");
+
+    std::string inst_err;
+    bool ok = install_bootanim_file_atomic(path, sha, inst_err);
+    if (!ok) return {false, inst_err};
+    if (!os_sha.empty() && sha == os_sha) {
+        unlink(kBootAnimCustomShaPath);
+    } else {
+        write_file_atomic(kBootAnimCustomShaPath, sha.data(), sha.size(), 0644);
+    }
     {
         std::lock_guard<std::mutex> lk(mu_);
         cfg_.sync_bootanimation = false;

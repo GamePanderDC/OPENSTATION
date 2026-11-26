@@ -14,6 +14,8 @@ public:
     OfflineAsr(const OfflineAsr&) = delete;
     OfflineAsr& operator=(const OfflineAsr&) = delete;
     bool initialize(std::string& error);
+    void unload();
+    bool is_ready() const;
     bool recognize(const std::vector<int16_t>& pcm, std::string& text, std::string& error);
 private:
     struct Impl;

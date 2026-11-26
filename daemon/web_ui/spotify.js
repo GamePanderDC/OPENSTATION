@@ -1,6 +1,30 @@
 (() => {
   "use strict";
 
+  if (!Promise.allSettled) {
+    Promise.allSettled = function(promises) {
+      return Promise.all(
+        Array.from(promises).map(function(p) {
+          return Promise.resolve(p).then(
+            function(value) { return { status: "fulfilled", value: value }; },
+            function(reason) { return { status: "rejected", reason: reason }; }
+          );
+        })
+      );
+    };
+  }
+
+  if (!Element.prototype.replaceChildren) {
+    Element.prototype.replaceChildren = function() {
+      while (this.firstChild) this.removeChild(this.firstChild);
+      for (var i = 0; i < arguments.length; i++) {
+        var node = arguments[i];
+        if (typeof node === "string") node = document.createTextNode(node);
+        this.appendChild(node);
+      }
+    };
+  }
+
   const byId = (id) => document.getElementById(id);
   const buttons = (selector) => Array.from(document.querySelectorAll(selector));
   const tv = new URLSearchParams(location.search).get("tv") === "1";
@@ -67,21 +91,28 @@
   }
 
   function renderPlayback(track) {
-    if (playing?.id !== track?.id || playing?.positionMs !== track?.positionMs ||
-        playing?.playing !== track?.playing) playbackReadAt = Date.now();
+    const prevId = playing ? playing.id : undefined;
+    const nextId = track ? track.id : undefined;
+    const prevPos = playing ? playing.positionMs : undefined;
+    const nextPos = track ? track.positionMs : undefined;
+    const prevPlay = playing ? playing.playing : undefined;
+    const nextPlay = track ? track.playing : undefined;
+    if (prevId !== nextId || prevPos !== nextPos || prevPlay !== nextPlay) playbackReadAt = Date.now();
     playing = track;
-    byId("spTitle").textContent = track?.title || "Музыка на станции";
-    byId("spArtist").textContent = track?.detail || "Выберите трек из каталога или включите музыку через Spotify Connect.";
+    byId("spTitle").textContent = (track && track.title) || "Музыка на станции";
+    byId("spArtist").textContent = (track && track.detail) || "Выберите трек из каталога или включите музыку через Spotify Connect.";
     const image = byId("spCover");
-    if (track?.cover && image.getAttribute("src") !== track.cover) image.src = track.cover;
-    image.hidden = !track?.cover;
+    const trackCover = track ? track.cover : null;
+    if (trackCover && image.getAttribute("src") !== trackCover) image.src = trackCover;
+    image.hidden = !trackCover;
     const link = byId("spTrackLink");
-    if (track?.link) link.href = track.link;
-    link.hidden = !track?.link;
+    const trackLink = track ? track.link : null;
+    if (trackLink) link.href = trackLink;
+    link.hidden = !trackLink;
     byId("spTransport").hidden = !track;
-    byId("spSave").hidden = track?.kind !== "track";
-    byId("spSave").textContent = lastSavedId && lastSavedId === track?.id ? "♥" : "♡";
-    byId("spPlayPause").textContent = track?.playing ? "Пауза" : "Играть";
+    byId("spSave").hidden = !track || track.kind !== "track";
+    byId("spSave").textContent = lastSavedId && track && lastSavedId === track.id ? "♥" : "♡";
+    byId("spPlayPause").textContent = track && track.playing ? "Пауза" : "Играть";
     renderClock();
   }
 
@@ -114,12 +145,14 @@
         clearCatalog();
       }
     }
-    if (typeof status.playback?.saved === "boolean") lastSavedId = status.playback.saved ? status.playback.id : "";
+    if (status.playback && typeof status.playback.saved === "boolean") {
+      lastSavedId = status.playback.saved ? status.playback.id : "";
+    }
     renderPlayback(status.playback);
   }
 
   function renderReceiver(receiver) {
-    const state = receiver?.state;
+    const state = receiver ? receiver.state : undefined;
     const descriptions = {
       missing: "Установите приёмник для воспроизведения на станции.",
       installing: "Скачивание и установка…",
@@ -127,11 +160,11 @@
       running: "Приёмник активен («OpenStation Max»). Играйте из каталога ниже или через Spotify Connect.",
       error: "Приёмник не отвечает.",
     };
-    byId("spReceiverState").textContent = receiver?.message || descriptions[state] || "Статус подключения недоступен.";
+    byId("spReceiverState").textContent = (receiver && receiver.message) || descriptions[state] || "Статус подключения недоступен.";
     const button = byId("spReceiver");
     button.hidden = !receiver || state === "unsupported" || state === "installing";
     button.disabled = receiverActionPending;
-    button.dataset.action = state === "running" ? "stop" : receiver?.installed ? "start" : "install";
+    button.dataset.action = state === "running" ? "stop" : (receiver && receiver.installed) ? "start" : "install";
     button.textContent = { install: "Установить", start: "Включить", stop: "Выключить" }[button.dataset.action];
   }
 
@@ -139,14 +172,19 @@
     clearTimeout(pollTimer);
     if (!visible || refreshPending) return;
     refreshPending = true;
-    let delay = 9000;
+    let delay = 20000;
     try {
-      const [account, receiver] = await Promise.allSettled([spotify("status"), request("/api/music/receivers")]);
-      if (account.status === "fulfilled") renderAccount(account.value);
+      const results = await Promise.allSettled([spotify("status"), request("/api/music/receivers")]);
+      const account = results[0];
+      const receiver = results[1];
+      if (account.status === "fulfilled") {
+        renderAccount(account.value);
+        if (account.value && account.value.playback && account.value.playback.playing) delay = 10000;
+      }
       else notice(account.reason.message);
       if (receiver.status === "fulfilled") {
         renderReceiver(receiver.value.spotify);
-        if (receiver.value.spotify?.state === "installing") delay = 1800;
+        if (receiver.value.spotify && receiver.value.spotify.state === "installing") delay = 2000;
       }
     } finally {
       refreshPending = false;
@@ -171,7 +209,9 @@
   if (window.parent !== window) {
     window.addEventListener("message", (event) => {
       if (event.source === window.parent && event.origin === location.origin &&
-          event.data?.type === "openstation-spotify-visibility") window.spotifyVisible(event.data.active);
+          event.data && event.data.type === "openstation-spotify-visibility") {
+        window.spotifyVisible(event.data.active);
+      }
     });
     const sendHeight = () => window.parent.postMessage({
       type: "openstation-spotify-height", height: document.querySelector("main").scrollHeight + 4,
@@ -199,7 +239,8 @@
     byId("spMore").hidden = true;
   }
 
-  function showSection(next, focusSearch = false) {
+  function showSection(next, focusSearch) {
+    if (focusSearch === undefined) focusSearch = false;
     section = next;
     context = null;
     clearCatalog();
@@ -268,7 +309,8 @@
     byId("spResults").append(fragment);
   }
 
-  async function loadPage(offset = 0) {
+  async function loadPage(offset) {
+    if (offset === undefined) offset = 0;
     const generation = ++browseGeneration;
     const status = byId("spResultsStatus");
     const more = byId("spMore");
@@ -276,7 +318,11 @@
     status.textContent = "Загрузка…";
     try {
       const page = await spotify("browse", {
-        section: context?.kind || section, id: context?.id || "", kind, query: term, offset,
+        section: (context && context.kind) || section,
+        id: (context && context.id) || "",
+        kind: kind,
+        query: term,
+        offset: offset,
       });
       if (generation !== browseGeneration) return;
       const loaded = Array.isArray(page.items) ? page.items : [];
@@ -302,7 +348,7 @@
     });
   }
   window.spotifyTransport = (verb) => playbackCommand({
-    action: verb === "toggle" ? (playing?.playing ? "pause" : "resume") : verb,
+    action: verb === "toggle" ? (playing && playing.playing ? "pause" : "resume") : verb,
   });
 
   function play(item) {
@@ -312,8 +358,12 @@
       ? rows.slice(index + 1).filter((row) => row.kind === "track" && row.playable !== false).map((row) => row.id)
       : [];
     playbackCommand({
-      action: "play", kind: item.kind, id: item.id, contextKind: isTrack ? context?.kind : undefined,
-      contextId: isTrack ? context?.id : undefined, nextTracks,
+      action: "play",
+      kind: item.kind,
+      id: item.id,
+      contextKind: isTrack && context ? context.kind : undefined,
+      contextId: isTrack && context ? context.id : undefined,
+      nextTracks: nextTracks,
     });
   }
 
@@ -330,9 +380,17 @@
       } catch (_) {}
     });
   }
+  if (tv) {
+    request("/api/status").then((data) => {
+      if (data && data.ip && byId("spSetupAddress") && !byId("spSetupQr").src) {
+        byId("spSetupAddress").textContent = "Откройте веб-пульт на телефоне: http://" + data.ip + ":8080/?music=spotify";
+      }
+    }).catch(() => {});
+  }
   byId("spBegin").addEventListener("click", () => action(async () => {
-    const { url } = await spotify("login", { clientId: byId("spClient").value.trim() });
-    byId("spLoginLink").href = url;
+    const clientId = byId("spClient").value.trim() || "be9665ed53914614a97ced3dae803761";
+    const data = await spotify("login", { clientId: clientId });
+    byId("spLoginLink").href = data.url;
     byId("spFinish").hidden = false;
     byId("spLoginLink").focus();
   }));
@@ -412,10 +470,19 @@
       const direction = directions[event.key];
       if (!direction) return;
       const focused = document.activeElement;
-      if (focused.tagName === "INPUT" && direction[0]) return;
+      if (focused && focused.tagName === "INPUT" && direction[0]) return;
       const candidates = buttons("button, input, a[href], summary").filter((node) =>
         !node.disabled && node.getClientRects().length && node !== focused);
-      const current = focused.getBoundingClientRect();
+      if (!candidates.length) return;
+      if (!focused || focused === document.body) {
+        const first = candidates.find((c) => c.classList.contains("active")) || candidates[0];
+        if (first) {
+          event.preventDefault();
+          first.focus({ preventScroll: true });
+          return;
+        }
+      }
+      const current = focused && focused.getBoundingClientRect ? focused.getBoundingClientRect() : { left: 0, right: 0, top: 0, bottom: 0 };
       const cx = (current.left + current.right) / 2;
       const cy = (current.top + current.bottom) / 2;
       let best = null;

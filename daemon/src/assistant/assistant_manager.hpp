@@ -63,6 +63,7 @@ public:
     void update_config(const AssistantConfig& cfg);
     void set_mic_muted(bool muted);
     void set_mic_sensitivity(int sensitivity);
+    void set_night_quiet_mode(bool night_quiet);
 
     void feed_audio_16k(const int16_t* samples, size_t count, float rms, float noise_rms, bool vqe_input = false);
 
@@ -108,17 +109,20 @@ private:
     void set_error(const std::string& msg, bool play_chime = true);
 
     json::Value build_setup_json(const AssistantConfig& c, bool announcement = false, bool manual_activity = false) const;
-    static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity);
+    static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool night_quiet = false);
 
     AssistantConfig cfg_;
     int mic_sensitivity_ = 85;
+    std::atomic<bool> night_quiet_mode_{false};
     mutable std::mutex cfg_mu_;
     AssistantCallbacks cb_;
     WakeWordEngine wake_word_;
     OfflineAsr local_asr_;
+    std::mutex local_asr_mu_;
     std::atomic<bool> local_asr_ready_{false};
     std::mutex quick_worker_mu_;
     std::thread quick_worker_;
+    std::atomic<bool> quick_worker_active_{false};
     std::mutex quick_pcm_mu_;
     std::condition_variable quick_pcm_cv_;
     std::vector<int16_t> quick_pending_pcm_;

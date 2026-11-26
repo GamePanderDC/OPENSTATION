@@ -90,6 +90,8 @@ struct AudioConfig {
 struct LocationConfig {
     bool auto_detect = true;
     std::string city;                  // Manual override if non-empty
+    std::string timezone;              // Manual IANA timezone override (empty = auto)
+    std::string resolved_timezone;     // Last resolved IANA timezone
     double lat = 0.0;
     double lon = 0.0;
     std::string resolved_city;
@@ -132,10 +134,10 @@ struct AssistantConfig {
     bool agent_mode = true;
     bool echo_guard = true;
     bool quiet_whisper_reply = false;
-    int pre_roll_ms = 1200;
-    int follow_up_sec = 4;
+    int pre_roll_ms = 500;
+    int follow_up_sec = 7;
     int max_session_sec = 120;
-    int vad_silence_ms = 900;
+    int vad_silence_ms = 800;
     std::vector<std::string> memory_notes;
 };
 
@@ -177,7 +179,23 @@ struct AlarmEntry {
     std::array<bool, 7> days{};        // Mon..Sun; all false = one-shot
     std::string label;
     bool enabled = true;
-    std::string sound = "chime";       // wave, calm, chime
+    std::string sound = "chime";       // wave, calm, chime, spotify
+    bool fade_in = false;
+    bool morning_briefing = false;
+};
+
+struct NightModeConfig {
+    bool enabled = false;
+    int start_hour = 23;               // 0..23 local hour
+    int end_hour = 7;                  // 0..23 local hour
+    int assistant_volume_cap = 35;     // 10..100% cap during night hours
+    bool dim_leds = true;              // dim/suppress ring & screen during night hours
+    bool quiet_wake_word = true;       // raise wake-word/VAD threshold to avoid night false wakes
+};
+
+struct SecurityConfig {
+    bool auth_enabled = false;         // optional LAN PIN/Bearer gate for mutating HTTP/WS calls
+    std::string access_pin;            // stored secret; masked in status JSON as pinSet
 };
 
 struct HomeAssistantConfig {
@@ -201,6 +219,8 @@ struct DaemonConfig {
     OtaConfig ota;
     NetworkConfig network;
     std::vector<AlarmEntry> alarms;
+    NightModeConfig night_mode;
+    SecurityConfig security;
     HomeAssistantConfig home_assistant;
 
     json::Value to_json() const;

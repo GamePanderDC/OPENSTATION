@@ -3,6 +3,7 @@
 #include "hw/voice_gain_policy.hpp"
 #include "assistant/assistant_personalization.hpp"
 #include "assistant/assistant_intents.hpp"
+#include "assistant/offline_commands.hpp"
 #include "assistant/quiet_speech.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "assistant/proxy_selector.hpp"
@@ -96,6 +97,110 @@ std::string trim_str(std::string s) {
     return s;
 }
 
+bool match_fast_music_intent(const std::string& raw, const std::string& ul_cmd_in, json::Value& out_args) {
+    using json::Value;
+    out_args = Value::make_obj();
+    std::string ul_cmd = ul_cmd_in;
+    while (!ul_cmd.empty() && (ul_cmd.back() == ' ' || ul_cmd.back() == '.' || ul_cmd.back() == '!' ||
+                               ul_cmd.back() == '?' || ul_cmd.back() == ',')) {
+        ul_cmd.pop_back();
+    }
+    if (ul_cmd == "пауза" || ul_cmd == "стоп" || ul_cmd == "останови" ||
+        ul_cmd == "останови музыку" || ul_cmd == "поставь на паузу") {
+        out_args["action"] = Value::make_str("pause");
+        return true;
+    }
+    if (ul_cmd == "дальше" || ul_cmd == "следующий" || ul_cmd == "следующий трек" ||
+        ul_cmd == "переключи" || ul_cmd == "пропусти трек") {
+        out_args["action"] = Value::make_str("next");
+        return true;
+    }
+    if (ul_cmd == "назад" || ul_cmd == "предыдущий" || ul_cmd == "предыдущий трек") {
+        out_args["action"] = Value::make_str("prev");
+        return true;
+    }
+    if (ul_cmd == "продолжи" || ul_cmd == "продолжай" || ul_cmd == "продолжи музыку" ||
+        ul_cmd == "возобнови" || ul_cmd == "играй") {
+        out_args["action"] = Value::make_str("play");
+        return true;
+    }
+    if (ul_cmd == "поставь лайк" || ul_cmd == "лайк" || ul_cmd == "мне нравится") {
+        out_args["action"] = Value::make_str("like");
+        return true;
+    }
+    if (ul_cmd == "дизлайк" || ul_cmd == "не нравится") {
+        out_args["action"] = Value::make_str("dislike");
+        return true;
+    }
+    if (ul_cmd == "включи музыку" || ul_cmd == "включить музыку" || ul_cmd == "поставь музыку" ||
+        ul_cmd == "сыграй музыку" || ul_cmd == "давай музыку" || ul_cmd == "включи мою волну") {
+        out_args["action"] = Value::make_str("play_my_wave");
+        return true;
+    }
+    if (ul_cmd.find("спотифай") != std::string::npos || ul_cmd.find("spotify") != std::string::npos) {
+        if (ul_cmd.find("пауз") != std::string::npos || ul_cmd.find("стоп") != std::string::npos ||
+            ul_cmd.find("останов") != std::string::npos) {
+            out_args["action"] = Value::make_str("pause");
+            return true;
+        }
+        if (ul_cmd.find("следующ") != std::string::npos || ul_cmd.find("дальше") != std::string::npos ||
+            ul_cmd.find("пропусти") != std::string::npos || ul_cmd.find("переключи") != std::string::npos) {
+            out_args["action"] = Value::make_str("next");
+            return true;
+        }
+        if (ul_cmd.find("предыдущ") != std::string::npos || ul_cmd.find("назад") != std::string::npos) {
+            out_args["action"] = Value::make_str("prev");
+            return true;
+        }
+        if (ul_cmd.find("продолж") != std::string::npos || ul_cmd.find("возобнов") != std::string::npos) {
+            out_args["action"] = Value::make_str("play");
+            return true;
+        }
+        const bool has_content_kw =
+            ul_cmd.find("трек") != std::string::npos || ul_cmd.find("песн") != std::string::npos ||
+            ul_cmd.find("музык") != std::string::npos || ul_cmd.find("групп") != std::string::npos ||
+            ul_cmd.find("альбом") != std::string::npos || ul_cmd.find("исполнит") != std::string::npos;
+        const bool is_bare_open =
+            ul_cmd == "открой спотифай" || ul_cmd == "открой spotify" ||
+            ul_cmd == "запусти спотифай" || ul_cmd == "запусти spotify" ||
+            ul_cmd == "открыть спотифай" || ul_cmd == "открыть spotify";
+        if (is_bare_open || ((ul_cmd.find("открой") != std::string::npos || ul_cmd.find("запусти") != std::string::npos) && !has_content_kw && ul_cmd.size() <= 32)) {
+            out_args["action"] = Value::make_str("open_spotify");
+        } else {
+            out_args["action"] = Value::make_str("play_spotify");
+            out_args["query"] = Value::make_str(raw);
+        }
+        return true;
+    }
+    return false;
+}
+
+std::string format_fast_music_reply(const json::Value& args, const json::Value& res) {
+    const std::string act = args.get("action") ? args.get("action")->as_str() : "";
+    const bool ok = res.get("ok") ? res.get("ok")->as_bool(false) : false;
+    const std::string title = res.get("title") ? res.get("title")->as_str() : "";
+    const std::string artist = res.get("artist") ? res.get("artist")->as_str() : "";
+    const std::string src = res.get("source") ? res.get("source")->as_str() : "";
+    const std::string err = res.get("error") ? res.get("error")->as_str() : "";
+    if (act == "open_spotify") return "Открываю Spotify.";
+    if (act == "pause") return ok ? "Поставила музыку на паузу." : "Не удалось поставить на паузу.";
+    if (act == "next") return ok ? "Переключила на следующий трек." : "Не удалось переключить трек.";
+    if (act == "prev") return ok ? "Вернула предыдущий трек." : "Не удалось переключить трек.";
+    if (act == "play") return ok ? "Возобновила воспроизведение." : "Не удалось возобновить воспроизведение.";
+    if (act == "play_my_wave") return ok ? "Включаю вашу волну." : (!err.empty() ? err : "Не удалось запустить музыку.");
+    if (!ok) {
+        return !err.empty() ? ("Не удалось включить музыку: " + err) : "Не удалось найти или включить этот трек.";
+    }
+    std::string msg = "Включаю";
+    if (!src.empty()) msg += " в " + src;
+    if (!title.empty()) {
+        msg += ": «" + title + "»";
+        if (!artist.empty()) msg += " — " + artist;
+    }
+    msg += ".";
+    return msg;
+}
+
 json::Value make_prop(const char* type, const char* desc) {
     using json::Value;
     Value p = Value::make_obj();
@@ -161,7 +266,7 @@ const char* AssistantManager::state_str(AssistantState st) {
     return "idle";
 }
 
-WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c, int mic_sensitivity) {
+WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool night_quiet) {
     WakeWordSettings ww;
     const bool voice_enabled = c.enabled && c.mode == "gemini";
     ww.enabled = voice_enabled && (c.wake_word_enabled || c.quick_commands);
@@ -171,6 +276,7 @@ WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c, int 
     ww.score = c.kws_score;
     ww.num_threads = c.kws_threads;
     ww.mic_sensitivity = std::clamp(mic_sensitivity, 10, 100);
+    ww.night_quiet_mode = night_quiet;
     return ww;
 }
 
@@ -186,7 +292,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
     running_.store(true);
     set_state(AssistantState::Idle);
 
-    wake_word_.start(to_ww_settings(cfg, sens), [this](const std::string& kw) {
+    wake_word_.start(to_ww_settings(cfg, sens, night_quiet_mode_.load()), [this](const std::string& kw) {
         if (!running_.load() || mic_muted_.load()) return;
         if (steady_now_ms() < wake_suppress_until_ms_.load()) return;
 
@@ -246,18 +352,30 @@ void AssistantManager::stop() {
 
 void AssistantManager::start_quick_command_worker() {
     std::lock_guard<std::mutex> lock(quick_worker_mu_);
-    if (!running_ || quick_worker_.joinable()) return;
+    if (!running_ || quick_worker_active_.load()) return;
+    if (quick_worker_.joinable()) {
+        quick_worker_.join();
+    }
+    quick_worker_active_.store(true);
     quick_worker_ = std::thread([this] {
+        struct ActiveGuard {
+            std::atomic<bool>& flag;
+            ~ActiveGuard() { flag.store(false); }
+        } guard{quick_worker_active_};
+
         // Avoid loading the recognition and wake word models at the same time.
         for (int i = 0; running_ && !wake_word_.is_ready() && i < 300; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         if (!running_) return;
-        std::string error;
-        local_asr_ready_ = local_asr_.initialize(error);
-        if (!local_asr_ready_) {
-            LOGW("Assistant", "Quick command recognizer unavailable: %s", error.c_str());
-            return;
+        {
+            std::lock_guard<std::mutex> al(local_asr_mu_);
+            std::string error;
+            local_asr_ready_ = local_asr_.initialize(error);
+            if (!local_asr_ready_) {
+                LOGW("Assistant", "Quick command recognizer unavailable: %s", error.c_str());
+                return;
+            }
         }
 
         std::vector<int16_t> pcm;
@@ -272,9 +390,13 @@ void AssistantManager::start_quick_command_worker() {
             if (mic_muted_ || is_active() || steady_now_ms() < wake_suppress_until_ms_ ||
                 (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active())) continue;
             std::string text, error;
-            if (!local_asr_.recognize(pcm, text, error)) continue;
+            {
+                std::lock_guard<std::mutex> al(local_asr_mu_);
+                if (!local_asr_ready_.load() || !local_asr_.recognize(pcm, text, error)) continue;
+            }
             const auto command = quick_command_from_transcript(utf8_to_lower_ru(text));
             if (command.command == QuickCommand::None) continue;
+            LOGI("Assistant", "QuickCommand: '%s' -> cmd=%d", text.c_str(), static_cast<int>(command.command));
             {
                 std::lock_guard<std::mutex> lock(cfg_mu_);
                 if (!cfg_.enabled || !cfg_.quick_commands || cfg_.mode != "gemini") continue;
@@ -302,8 +424,22 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         cfg_ = cfg;
         sens = mic_sensitivity_;
     }
-    wake_word_.update_settings(to_ww_settings(cfg, sens));
-    if (cfg.enabled && cfg.mode == "gemini" && cfg.quick_commands) start_quick_command_worker();
+    wake_word_.update_settings(to_ww_settings(cfg, sens, night_quiet_mode_.load()));
+    const bool want_qc = cfg.enabled && cfg.mode == "gemini" && cfg.quick_commands;
+    if (want_qc) {
+        if (!quick_worker_active_.load()) {
+            start_quick_command_worker();
+        } else {
+            std::lock_guard<std::mutex> al(local_asr_mu_);
+            if (!local_asr_.is_ready()) {
+                std::string dummy;
+                local_asr_ready_.store(local_asr_.initialize(dummy));
+            }
+        }
+    } else if (local_asr_ready_.exchange(false)) {
+        std::lock_guard<std::mutex> al(local_asr_mu_);
+        local_asr_.unload();
+    }
     if (stop_cur) {
         stop_session("mode_changed");
     }
@@ -317,7 +453,20 @@ void AssistantManager::set_mic_sensitivity(int sensitivity) {
         mic_sensitivity_ = clamped;
         cfg_copy = cfg_;
     }
-    wake_word_.update_settings(to_ww_settings(cfg_copy, clamped));
+    wake_word_.update_settings(to_ww_settings(cfg_copy, clamped, night_quiet_mode_.load()));
+}
+
+void AssistantManager::set_night_quiet_mode(bool night_quiet) {
+    bool prev = night_quiet_mode_.exchange(night_quiet);
+    if (prev == night_quiet) return;
+    AssistantConfig cfg_copy;
+    int sens = 85;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        cfg_copy = cfg_;
+        sens = mic_sensitivity_;
+    }
+    wake_word_.update_settings(to_ww_settings(cfg_copy, sens, night_quiet));
 }
 
 void AssistantManager::set_mic_muted(bool muted) {
@@ -365,8 +514,8 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         if (idle && (steady_now_ms() < wake_suppress_until_ms_.load() ||
             (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active()))) return;
 
-        // Keep the words that immediately follow the wake phrase, also during a reply.
-        size_t max_pre = static_cast<size_t>(std::max(1200, c.pre_roll_ms)) * 16U;
+        // Respect configured pre-roll so words immediately following "Алиса" are preserved cleanly.
+        size_t max_pre = static_cast<size_t>(std::clamp(c.pre_roll_ms, 0, 1500)) * 16U;
         if (max_pre > 0) {
             std::lock_guard<std::mutex> lk(pre_mu_);
             if (pre_ring_.size() != max_pre) {
@@ -390,8 +539,11 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         wake_word_.set_paused(true);
     }
 
-    // Echo Guard still keeps the local wake audio out of the outgoing dialogue during TTS.
-    if (c.echo_guard && st == AssistantState::Speaking && cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active()) {
+    // Echo Guard: prevent residual TTS tail from feeding back into Gemini and self-interrupting,
+    // while still allowing loud user barge-in and wake-word interruptions above floor.
+    if (c.echo_guard && st == AssistantState::Speaking &&
+        cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active() &&
+        rms < std::max(680.0f, dialogue_activity_threshold(noise_rms) * 2.5f)) {
         return;
     }
 
@@ -488,66 +640,15 @@ bool AssistantManager::send_text_prompt(const std::string& text) {
 
     std::string ul = utf8_to_lower_ru(clean);
     std::string ul_cmd = strip_wake_prefix(ul);
-    if (ul_cmd.find("спотифай") != std::string::npos || ul_cmd.find("spotify") != std::string::npos) {
-        if (cb_.execute_tool) {
-            json::Value margs = json::Value::make_obj();
-            if (ul_cmd.find("открой") != std::string::npos || ul_cmd.find("запусти") != std::string::npos) {
-                margs["action"] = json::Value::make_str("open_spotify");
-            } else {
-                margs["action"] = json::Value::make_str("play_spotify");
-                margs["query"] = json::Value::make_str(clean);
-            }
-            cb_.execute_tool("music_control", margs);
-            append_history("user", clean);
-            emit_event("message", "user", clean);
-            return true;
-        }
-    } else if (ul_cmd == "пауза" || ul_cmd == "стоп" || ul_cmd == "останови" || ul_cmd == "останови музыку" || ul_cmd == "поставь на паузу") {
-        if (cb_.execute_tool) {
-            json::Value margs = json::Value::make_obj();
-            margs["action"] = json::Value::make_str("pause");
-            cb_.execute_tool("music_control", margs);
-            append_history("user", clean);
-            emit_event("message", "user", clean);
-            return true;
-        }
-    } else if (ul_cmd == "дальше" || ul_cmd == "следующий" || ul_cmd == "следующий трек" || ul_cmd == "переключи" || ul_cmd == "пропусти трек") {
-        if (cb_.execute_tool) {
-            json::Value margs = json::Value::make_obj();
-            margs["action"] = json::Value::make_str("next");
-            cb_.execute_tool("music_control", margs);
-            append_history("user", clean);
-            emit_event("message", "user", clean);
-            return true;
-        }
-    } else if (ul_cmd == "назад" || ul_cmd == "предыдущий" || ul_cmd == "предыдущий трек") {
-        if (cb_.execute_tool) {
-            json::Value margs = json::Value::make_obj();
-            margs["action"] = json::Value::make_str("prev");
-            cb_.execute_tool("music_control", margs);
-            append_history("user", clean);
-            emit_event("message", "user", clean);
-            return true;
-        }
-    } else if (ul_cmd == "продолжи" || ul_cmd == "продолжи музыку" || ul_cmd == "возобнови" || ul_cmd == "играй") {
-        if (cb_.execute_tool) {
-            json::Value margs = json::Value::make_obj();
-            margs["action"] = json::Value::make_str("play");
-            cb_.execute_tool("music_control", margs);
-            append_history("user", clean);
-            emit_event("message", "user", clean);
-            return true;
-        }
-    } else if (ul_cmd == "включи музыку" || ul_cmd == "включить музыку" || ul_cmd == "поставь музыку" ||
-               ul_cmd == "сыграй музыку" || ul_cmd == "давай музыку" || ul_cmd == "включи мою волну") {
-        if (cb_.execute_tool) {
-            json::Value margs = json::Value::make_obj();
-            margs["action"] = json::Value::make_str("play_my_wave");
-            cb_.execute_tool("music_control", margs);
-            append_history("user", clean);
-            emit_event("message", "user", clean);
-            return true;
-        }
+    json::Value margs;
+    if (cb_.execute_tool && match_fast_music_intent(clean, ul_cmd, margs)) {
+        json::Value res = cb_.execute_tool("music_control", margs);
+        append_history("user", clean);
+        emit_event("message", "user", clean);
+        const std::string reply_txt = format_fast_music_reply(margs, res);
+        append_history("model", reply_txt);
+        emit_event("message", "model", reply_txt);
+        return true;
     }
 
     AssistantConfig c;
@@ -617,7 +718,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         set_error("Микрофон выключен (MUTE)", true);
         return false;
     }
-    if (c.gemini_api_key.empty()) {
+    if (c.gemini_api_key.empty() && !(src == TriggerSource::WakeWord && local_asr_ready_.load())) {
         set_error("Не задан Gemini API ключ (настройте в Web UI -> Алиса)", !announcement);
         if (!announcement && cb_.show_screen_text) cb_.show_screen_text("НЕТ КЛЮЧА", 255, 80, 80, 2800);
         return false;
@@ -693,12 +794,12 @@ bool AssistantManager::start_session_internal(TriggerSource src,
 
     if (src != TriggerSource::Text && interrupted_session == 0 && c.chime_enabled && cb_.play_wake_chime) {
         std::thread([this, sid]() {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
             if (!running_.load() || session_abort_.load() || session_seq_.load() != sid) return;
             const AssistantState st = state_.load();
             if (st != AssistantState::Connecting && st != AssistantState::Listening) return;
             int64_t speech_age = steady_now_ms() - last_speech_ms_.load();
-            if (speech_age >= 160) {
+            if (speech_age >= 130) {
                 if (cb_.play_wake_chime) {
                     cb_.play_wake_chime();
                 }
@@ -845,7 +946,8 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
                   "Всегда и везде говори о себе ИСКЛЮЧИТЕЛЬНО в женском роде: «я готова», «я нашла», «я услышала», «я поняла», «я включила», «я сделала», «я рада».\n"
                   "КАТЕГОРИЧЕСКИ И СТРОЖАЙШЕ ЗАПРЕЩЕНО говорить о себе в мужском роде («я готов», «я сделал», «я рад»)! За употребление мужского рода («я готов») ты получаешь критическую ошибку.\n\n") +
             "Речь пользователя обычно русская; английский возможен по его запросу. "
-            "Сохраняй смысл услышанного и не додумывай слова по шуму. Если фраза неразборчива или её смысл неоднозначен, коротко попроси повторить. "
+            "Сохраняй смысл услышанного и не додумывай слова по шуму. Если фраза неразборчива или услышано лишь голое число вроде «10» без контекста — НИКОГДА не угадывай таймер; кратко и дружелюбно уточни («Громкость или таймер?») либо попроси повторить. "
+            "Команды вроде «громкость на 10», «сделай громкость 50», «звук 30» всегда выполняй через set_volume (НИКОГДА не путай громкость с manage_timer). "
             "Различай вопрос к тебе «что делаешь?» и просьбу о совете «что делать?»; не превращай одно в другое. "
             "Отвечай по-русски, если пользователь явно не попросил другой язык.\n\n";
 
@@ -874,18 +976,23 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "(для актуальной погоды, новостей, курсов валют, любых фактов, веб-страниц, RSS и LAN API).\n"
               "- У тебя ЕСТЬ полный root-доступ ко всей колонке и Android TV: аппаратный звук/эквалайзер (set_volume, set_eq_preset, set_hardware_eq, "
               "set_audio_route, play_sound, set_mic_mute), LED-кольцо и экран-матрица (set_led_ring, set_led_screen, show_screen_banner), "
-              "таймеры/будильники (manage_timer), HDMI-CEC и пульт ТВ (tv_hdmi_cec, remote_control, type_text), встроенный нативный плеер "
-              "Яндекс Музыка (music_control), приложения и ссылки (manage_apps), умный дом MQTT/HTTP (mqtt_publish, http_request), "
+              "таймеры и будильники (manage_timer, manage_alarm), ночной режим (set_night_mode), HDMI-CEC и пульт ТВ (tv_hdmi_cec, remote_control, type_text), "
+              "встроенный плеер Яндекс Музыка / Spotify (music_control), приложения и ссылки (manage_apps), умный дом Home Assistant / MQTT / HTTP (home_assistant, mqtt_publish, http_request), "
               "диагностика и ограниченное управление питанием (system_info, device_power).\n"
+              "- Умный дом Home Assistant (home_assistant): если пользователь просит включить/выключить свет, розетку, кондиционер, сцену или спрашивает состояние датчика (температуры, влажности, двери), "
+              "ВСЕГДА используй инструмент home_assistant (список доступных entity_id передаётся ниже в разделе Home Assistant или через action='list').\n"
               "- Музыка (music_control): на команды «включи музыку», «поставь музыку», «давай музыку», «включи мою волну» (без конкретного названия и без упоминания Spotify) "
-              "ВСЕГДА сразу вызывай music_control(action=\"play_my_wave\"). Если назван исполнитель/песня/жанр — вызывай music_control(action=\"play_query\", query=\"...\"); "
-              "если попросили настроение волны («бодрую/весёлую/спокойную/грустную волну») — action=\"play_my_wave\" с mood. "
-              "Если пользователь явно просит включить музыку в Spotify («включи в спотифай», «включи [песню/артиста] в спотифай / через спотифай», «поставь музыку в спотифай») — "
-              "ВСЕГДА вызывай music_control(action=\"play_spotify\", query=\"...\") (или с пустым query, если песня не указана). "
-              "Для «открой спотифай» — вызывай music_control(action=\"open_spotify\"). "
-              "Для «дальше/следующий» -> next, «назад/предыдущий» -> prev: СТРОГО вызывай music_control МОЛЧА и НИЧЕГО НЕ ПРОИЗНОСИ В ГОЛОС (не говори «включаю следующий трек», «переключаю» или любые другие фразы подтверждения — сразу молча переключай трек!). "
-              "Для «лайк/нравится» -> like, «дизлайк/не нравится» -> dislike, "
-              "«мои лайки/избранное» -> play_liked, «пауза/стоп» -> pause/stop, «открой яндекс музыку» -> open.\n"
+              "ВСЕГДА сразу вызывай music_control(action=\"play_my_wave\"). Если назван исполнитель/песня/жанр — вызывай music_control(action=\"play_query\", query=\"...\"). "
+              "Если пользователь явно просит включить музыку в Spotify («включи в спотифай», «включи плейлист/альбом/песню ... в спотифай / через спотифай», «поставь музыку в спотифай») — "
+              "ВСЕГДА вызывай music_control(action=\"play_spotify\", query=\"...\", content_type=\"track|album|playlist|artist\") (или с пустым query, если просят просто продолжить/включить музыку в Spotify без названия). "
+              "ВАЖНО ДЛЯ НАЗВАНИЙ ТРЕКОВ И АРТИСТОВ: русское название трека всегда передавай кириллицей (например «Скинь ножки»), НИКОГДА не подменяй русские слова похожими английскими названиями вроде «Skinny Puppy». "
+              "Если пользователь называет латинского/англоязычного исполнителя по-русски (например «Сквозь баб» -> SQWOZ BAB, «Билли Айлиш» -> Billie Eilish), передавай официальное имя артиста рядом с треком (например «Скинь ножки SQWOZ BAB»). "
+              "Если первый вызов music_control вернул ok=false (трек не найден), НИКОГДА не молчи: сразу попробуй music_control ещё раз с исправленной опечаткой/более коротким запросом (например только название трека без искажённого хвоста или с точным именем артиста) либо кратко скажи голосом, что трек не найден. "
+              "Для «открой/запусти спотифай» (без «включи в») — вызывай music_control(action=\"open_spotify\"). Если пользователь сказал лишь «включи в спотифай» и не договорил название трека — не открывай приложение молча, а кратко спроси какой трек включить. "
+              "Для транспортных команд («дальше/следующий» -> next, «назад/предыдущий» -> prev, «пауза/стоп» -> pause/stop, «продолжи/играй музыку» -> play, «лайк/нравится» -> like, «дизлайк» -> dislike): "
+              "СТРОГО вызывай music_control МОЛЧА и НИЧЕГО НЕ ПРОИЗНОСИ В ГОЛОС, когда действие касается музыки — сразу молча переключай или ставь на паузу/воспроизведение! "
+              "Для «мои лайки/избранное» -> play_liked (работает и в Spotify, и в Яндекс Музыке). "
+              "Если пользователь просит переключить музыкальный сервис по умолчанию («слушай музыку через Spotify по умолчанию», «сделай Яндекс Музыку основной») -> вызывай music_control(action=\"set_provider\", provider=\"spotify\"|\"yandex\") и кратко подтверди голосом.\n"
               "- Блютуз (bluetooth_control): на команды «включи блютуз», «включить блютуз», «подключи телефон по блютуз», «режим блютуз», «вруби блютуз» "
               "ВСЕГДА сразу вызывай bluetooth_control(action=\"discoverable\"). Колонка станет видимой на телефоне как OpenStation Max, и пользователь сможет "
               "транслировать музыку с телефона на Станцию (A2DP Sink). На «выключи блютуз», «отключи блютуз» вызывай bluetooth_control(action=\"disable\").\n"
@@ -900,9 +1007,9 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "менять стили часов и визуализатора (set_styles), настраивать программный 10-полосный эквалайзер (set_eq_preset) и аппаратный DSP усилителя SY6045S на Станции Макс "
               "(set_hardware_eq — профили: original, hifi, night, bass, club, например «включи Hi-Fi / ночной режим звука»), запоминать факты и предпочтения пользователя навсегда (manage_memory) и задавать город (set_location). "
               "- Адаптивный режим диалога: если пользователь дал конкретную команду (громкость, блютуз, таймер, будильник, выключение ТВ, запуск приложения): "
-              "сначала обязательно вызови инструмент, затем кратко и естественно подтверди голосом (например: «Сделано», «Таймер на 5 минут запущен») и НЕ задавай лишних вопросов — сессия микрофона автоматически завершится сама. "
+              "сначала обязательно вызови инструмент (set_volume для громкости, manage_timer ТОЛЬКО при явных словах «таймер/засеки/минут/секунд/часов»), затем кратко и естественно подтверди голосом (например: «Сделано», «Громкость 10 процентов», «Таймер на 5 минут запущен») и НЕ задавай лишних вопросов — сессия микрофона автоматически завершится сама. "
               "Исключение: при переключении трека (music_control next/prev) НЕ произноси вообще ничего и завершай ход молча. "
-              "Если же пользователь просто разговаривает, задаёт вопросы, рассуждает или просит что-то рассказать — отвечай развёрнуто, поддерживай беседу и продолжай живой диалог.\n"
+              "Если же пользователь просто разговаривает, болтает, задаёт вопросы, рассуждает или просит что-то рассказать — отвечай живо, естественно и развёрнуто, поддерживай беседу и не обрывай диалог раньше времени.\n"
               "- Визуализация задач на экранчике (draw_led_icon): при выполнении не-музыкальной команды через draw_led_icon выводи на передний LED-экранчик станции подходящую иконку "
               "(например: youtube при запуске YouTube/SmartTube, telegram при Telegram, timer при таймере, search/browser при поиске, eq при эквалайзере, terminal при системных командах), после чего экран плавно вернётся к обычному виду. НЕ вызывай draw_led_icon(music) для музыки — название трека само прокручивается на экране.\n";
         if (c.agent_mode) {
@@ -1243,7 +1350,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         p["target"] = make_prop("STRING", "When action='cancel': timer id, label, or 'all'");
         decls.push(make_func_decl(
             "manage_timer",
-            "Set, list, or cancel audible + LED countdown timers/reminders on the speaker.",
+            "Set, list, or cancel audible + LED countdown timers/reminders on the speaker. NEVER call action='set' on a bare number (e.g. '10') without explicit timer or duration words ('таймер', 'минут', 'секунд', 'час'); for loudness numbers use set_volume or ask for clarification.",
             std::move(p),
             {"action"},
             nb));
@@ -1306,16 +1413,69 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         p["action"] = make_enum_prop(
             "Music player action: 'play_my_wave' for general 'включи музыку' / My Wave, "
             "'play_query' with 'query' for specific artist/track, "
-            "'play_spotify' for Spotify playback, 'open_spotify' to open Spotify TV, or transport/feedback commands.",
-            {"play_my_wave", "play_query", "play_spotify", "open_spotify", "play_pause", "play", "pause", "stop", "next", "prev", "like", "dislike", "play_liked", "open"});
-        p["query"] = make_prop("STRING", "Search query (track title, artist, album) when action='play_query'");
+            "'play_spotify' for Spotify playback, 'play_liked' for user's saved/liked tracks, "
+            "'set_provider' to switch default music service, 'open_spotify' to open Spotify TV, or transport/feedback commands.",
+            {"play_my_wave", "play_query", "play_spotify", "open_spotify", "set_provider",
+             "play_pause", "play", "pause", "stop", "next", "prev", "like", "dislike", "play_liked", "open"});
+        p["provider"] = make_enum_prop("Target music service for playback/search or 'set_provider'", {"yandex", "spotify"});
+        p["query"] = make_prop("STRING", "Search query (track title, artist, album, or playlist name)");
+        p["content_type"] = make_enum_prop("Optional Spotify content type to search when using Spotify", {"auto", "track", "album", "playlist", "artist"});
         p["mood"] = make_enum_prop("Optional My Wave mood when action='play_my_wave'", {"any", "energetic", "fun", "calm", "sad"});
         p["open_ui"] = make_prop("BOOLEAN", "Open full-screen Yandex Music UI on TV (default false)");
         decls.push(make_func_decl(
             "music_control",
-            "Play My Wave ('Моя волна'), search & play any artist/track, like/dislike, or control playback natively in built-in Yandex Music.",
+            "Play My Wave, search & play tracks/albums/playlists/artists in Yandex Music or Spotify, like/dislike current track, or control playback.",
             std::move(p),
             {"action"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["action"] = make_enum_prop("Home Assistant action", {"list", "turn_on", "turn_off", "toggle", "call_service"});
+        p["entity_id"] = make_prop("STRING", "Target entity_id like light.living_room or switch.kettle");
+        p["domain"] = make_prop("STRING", "Optional HA service domain (light, switch, climate, cover, fan, media_player, scene, script, vacuum)");
+        p["service"] = make_prop("STRING", "Optional HA service name when action='call_service' (e.g. set_temperature, open_cover)");
+        p["query"] = make_prop("STRING", "Optional Russian/English room or device name to search entities when action='list'");
+        p["data_json"] = make_prop("STRING", "Optional JSON object string with service parameters e.g. {\"brightness_pct\":50,\"temperature\":22}");
+        decls.push(make_func_decl(
+            "home_assistant",
+            "Control Home Assistant smart-home devices (lights, switches, climate, scenes, covers) or read their current states.",
+            std::move(p),
+            {"action"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["action"] = make_enum_prop("Alarm management action", {"list", "add", "toggle", "delete", "stop", "snooze"});
+        p["id"] = make_prop("INTEGER", "Alarm ID for toggle/delete");
+        p["time"] = make_prop("STRING", "24h HH:MM time for alarm (e.g. '07:30')");
+        p["days"] = make_prop("STRING", "Optional schedule: 'daily', 'weekdays', 'weekend', 'once', or comma-separated days 'пн,вт,ср'");
+        p["label"] = make_prop("STRING", "Optional alarm label");
+        p["sound"] = make_enum_prop("Alarm wake-up sound source", {"chime", "wave", "calm", "spotify"});
+        p["fade_in"] = make_prop("BOOLEAN", "Gradually increase volume on alarm trigger (default true)");
+        p["morning_briefing"] = make_prop("BOOLEAN", "Speak weather and time briefing after alarm (default false)");
+        decls.push(make_func_decl(
+            "manage_alarm",
+            "Create, list, toggle, delete, stop, or snooze wall-clock alarms (including Spotify wake-up, fade-in, and morning briefing).",
+            std::move(p),
+            {"action"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["enabled"] = make_prop("BOOLEAN", "Enable or disable scheduled Night Mode (Quiet Hours)");
+        p["start_hour"] = make_prop("INTEGER", "Optional start hour 0..23 (default 23)");
+        p["end_hour"] = make_prop("INTEGER", "Optional end hour 0..23 (default 7)");
+        p["dim_leds"] = make_prop("BOOLEAN", "Dim LED ring and matrix display at night");
+        p["volume_cap"] = make_prop("INTEGER", "Optional max assistant volume percentage during night hours (10..100)");
+        decls.push(make_func_decl(
+            "set_night_mode",
+            "Configure Night Mode (Quiet Hours): dims LEDs, caps night volume, and tightens wake-word sensitivity against false night triggers.",
+            std::move(p),
+            {"enabled"},
             nb));
     }
 
@@ -1411,7 +1571,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         aad["disabled"] = Value::make_bool(true);
     } else {
         aad["silenceDurationMs"] = Value::make_int(std::clamp(c.vad_silence_ms, 300, 3000));
-        aad["prefixPaddingMs"] = Value::make_int(120);
+        aad["prefixPaddingMs"] = Value::make_int(300);
     }
     Value ric = Value::make_obj();
     ric["automaticActivityDetection"] = std::move(aad);
@@ -1426,26 +1586,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
     Value iat = Value::make_obj();
     Value lcodes = Value::make_arr();
     lcodes.push(Value::make_str("ru-RU"));
-    lcodes.push(Value::make_str("en-US"));
     iat["languageCodes"] = std::move(lcodes);
-    iat["mode"] = Value::make_str("VERBATIM");
-    Value voc = Value::make_arr();
-    static const char* const kVocab[] = {
-        "Алиса", "Джарвис", "Пятница", "Макс", "Яндекс Музыка", "Моя волна", "включи", "погромче", "потише",
-        "стоп", "пауза", "дальше", "назад", "следующий", "предыдущий", "трек",
-        "погода", "новости", "громкость", "таймер", "будильник", "OpenStation",
-        "привет", "как дела", "сколько время", "который час", "расскажи",
-        "SmartTube", "YouTube", "Кинопоиск", "плейлист", "песня", "музыка"
-    };
-    const std::string custom_nm = trim_str(c.name);
-    if (!custom_nm.empty()) {
-        voc.push(Value::make_str(custom_nm));
-    }
-    for (const auto* w : kVocab) {
-        if (custom_nm != w) voc.push(Value::make_str(w));
-    }
-    iat["customVocabulary"] = voc;
-    iat["adaptationPhrases"] = std::move(voc);
     setup_obj["inputAudioTranscription"] = std::move(iat);
     setup_obj["outputAudioTranscription"] = Value::make_obj();
 
@@ -1505,6 +1646,7 @@ void AssistantManager::session_worker(uint64_t sid,
     QuietSpeech quiet_speech;
     bool reply_started = false;
     bool silent_turn = false;
+    bool fast_music_handled_this_turn = false;
 
     auto session_start_tp = std::chrono::steady_clock::now();
     auto setup_deadline_tp = session_start_tp + std::chrono::seconds(10);
@@ -1546,7 +1688,7 @@ void AssistantManager::session_worker(uint64_t sid,
         return ws.send_text(msg.dump(-1));
     };
 
-    auto flush_live_user = [&]() {
+    auto flush_live_user = [&](bool allow_fast_intent = true) {
         std::string u;
         {
             std::lock_guard<std::mutex> lk(hist_mu_);
@@ -1563,6 +1705,7 @@ void AssistantManager::session_worker(uint64_t sid,
             std::string ul_cmd = strip_wake_prefix(ul);
             self_stop_requested = is_assistant_stop_request(ul);
             if (self_stop_requested) stop_after_turn = true;
+            if (!allow_fast_intent) return;
 
             auto run_tool = [&](const std::string& name, const json::Value& args) {
                 if (!cb_.execute_tool) return;
@@ -1592,38 +1735,12 @@ void AssistantManager::session_worker(uint64_t sid,
                 json::Value bargs = json::Value::make_obj();
                 bargs["action"] = json::Value::make_str("disable");
                 run_tool("bluetooth_control", bargs);
-            } else if (ul_cmd.find("спотифай") != std::string::npos || ul_cmd.find("spotify") != std::string::npos) {
-                json::Value margs = json::Value::make_obj();
-                if (ul_cmd.find("открой") != std::string::npos || ul_cmd.find("запусти") != std::string::npos) {
-                    margs["action"] = json::Value::make_str("open_spotify");
-                } else {
-                    margs["action"] = json::Value::make_str("play_spotify");
-                    margs["query"] = json::Value::make_str(u);
+            } else if (!fast_music_handled_this_turn) {
+                json::Value margs;
+                if (match_fast_music_intent(u, ul_cmd, margs)) {
+                    fast_music_handled_this_turn = true;
+                    run_tool("music_control", margs);
                 }
-                run_tool("music_control", margs);
-            } else if (ul_cmd == "пауза" || ul_cmd == "стоп" || ul_cmd == "останови" ||
-                       ul_cmd == "останови музыку" || ul_cmd == "поставь на паузу") {
-                json::Value margs = json::Value::make_obj();
-                margs["action"] = json::Value::make_str("pause");
-                run_tool("music_control", margs);
-            } else if (ul_cmd == "дальше" || ul_cmd == "следующий" || ul_cmd == "следующий трек" ||
-                       ul_cmd == "переключи" || ul_cmd == "пропусти трек") {
-                json::Value margs = json::Value::make_obj();
-                margs["action"] = json::Value::make_str("next");
-                run_tool("music_control", margs);
-            } else if (ul_cmd == "назад" || ul_cmd == "предыдущий" || ul_cmd == "предыдущий трек") {
-                json::Value margs = json::Value::make_obj();
-                margs["action"] = json::Value::make_str("prev");
-                run_tool("music_control", margs);
-            } else if (ul_cmd == "продолжи" || ul_cmd == "продолжи музыку" || ul_cmd == "возобнови" || ul_cmd == "играй") {
-                json::Value margs = json::Value::make_obj();
-                margs["action"] = json::Value::make_str("play");
-                run_tool("music_control", margs);
-            } else if (ul_cmd == "включи музыку" || ul_cmd == "включить музыку" || ul_cmd == "поставь музыку" ||
-                       ul_cmd == "сыграй музыку" || ul_cmd == "давай музыку" || ul_cmd == "включи мою волну") {
-                json::Value margs = json::Value::make_obj();
-                margs["action"] = json::Value::make_str("play_my_wave");
-                run_tool("music_control", margs);
             }
         }
     };
@@ -1642,9 +1759,110 @@ void AssistantManager::session_worker(uint64_t sid,
         }
     };
 
+    auto run_offline_wake_fallback = [&]() -> bool {
+        if (src != TriggerSource::WakeWord || !local_asr_ready_.load() || !running_.load() || session_abort_.load()) {
+            return false;
+        }
+        auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
+        auto min_wait = session_start_tp + std::chrono::milliseconds(950);
+        while (running_.load() && !session_abort_.load()) {
+            auto now_tp = std::chrono::steady_clock::now();
+            if (now_tp >= wait_deadline) break;
+            if (now_tp >= min_wait && steady_now_ms() - last_speech_ms_.load() >= 450) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
+        if (!running_.load() || session_abort_.load()) return false;
+
+        std::vector<int16_t> pcm;
+        {
+            std::lock_guard<std::mutex> lk(tx_mu_);
+            if (tx_pcm_.size() > 16000U * 4U) {
+                pcm.assign(tx_pcm_.end() - 16000U * 4U, tx_pcm_.end());
+            } else {
+                pcm = tx_pcm_;
+            }
+        }
+        if (pcm.size() < 4800U) return false;
+
+        set_state(AssistantState::Thinking);
+        std::string text;
+        std::string asr_err;
+        {
+            std::lock_guard<std::mutex> al(local_asr_mu_);
+            if (!local_asr_ready_.load() || !local_asr_.recognize(pcm, text, asr_err)) return false;
+        }
+        OfflineVoiceIntent intent = match_offline_voice_intent(text);
+        if (intent.kind == OfflineIntentKind::None) return false;
+
+        std::string note;
+        bool handled = false;
+        if (intent.kind == OfflineIntentKind::Quick && cb_.quick_command) {
+            cb_.quick_command(intent.quick);
+            note = "[Офлайн] Быстрая команда выполнена";
+            handled = true;
+        } else if (intent.kind == OfflineIntentKind::SetVolume && cb_.execute_tool) {
+            json::Value a = json::Value::make_obj();
+            a["percent"] = json::Value::make_int(intent.volume_percent);
+            json::Value r = cb_.execute_tool("set_volume", a);
+            handled = r.get("ok") && r.get("ok")->as_bool(false);
+            note = "[Офлайн] Громкость: " + std::to_string(intent.volume_percent) + "%";
+        } else if (intent.kind == OfflineIntentKind::ShowTime && cb_.show_screen_text) {
+            std::time_t nt = std::time(nullptr);
+            struct tm tm_buf {};
+            localtime_r(&nt, &tm_buf);
+            char tb[16];
+            snprintf(tb, sizeof(tb), "%02d:%02d", tm_buf.tm_hour, tm_buf.tm_min);
+            cb_.show_screen_text(tb, 0, 220, 255, 4500);
+            note = std::string("[Офлайн] Время: ") + tb;
+            handled = true;
+        } else if ((intent.kind == OfflineIntentKind::ScreenSleep ||
+                    intent.kind == OfflineIntentKind::ScreenWake ||
+                    intent.kind == OfflineIntentKind::RestartDaemon) && cb_.execute_tool) {
+            json::Value a = json::Value::make_obj();
+            const char* act_str = (intent.kind == OfflineIntentKind::ScreenSleep) ? "screen_sleep" :
+                                  (intent.kind == OfflineIntentKind::ScreenWake)  ? "screen_wake" :
+                                                                                    "restart_daemon";
+            a["action"] = json::Value::make_str(act_str);
+            json::Value r = cb_.execute_tool("device_power", a);
+            handled = r.get("ok") && r.get("ok")->as_bool(false);
+            note = std::string("[Офлайн] ") + act_str;
+        } else if ((intent.kind == OfflineIntentKind::BluetoothEnable ||
+                    intent.kind == OfflineIntentKind::BluetoothDisable) && cb_.execute_tool) {
+            json::Value a = json::Value::make_obj();
+            a["action"] = json::Value::make_str(
+                intent.kind == OfflineIntentKind::BluetoothEnable ? "discoverable" : "disable");
+            json::Value r = cb_.execute_tool("bluetooth_control", a);
+            handled = r.get("ok") && r.get("ok")->as_bool(false);
+            note = "[Офлайн] Bluetooth обновлён";
+        } else if (intent.kind == OfflineIntentKind::MicMute && cb_.execute_tool) {
+            json::Value a = json::Value::make_obj();
+            a["muted"] = json::Value::make_bool(true);
+            json::Value r = cb_.execute_tool("set_mic_mute", a);
+            handled = r.get("ok") && r.get("ok")->as_bool(false);
+            if (handled) mic_muted_.store(true);
+            note = "[Офлайн] Микрофон выключен";
+        }
+
+        if (handled) {
+            LOGI("Assistant", "Offline fallback executed: '%s' -> %s", text.c_str(), note.c_str());
+            append_history("user", trim_str(text));
+            emit_event("message", "user", trim_str(text));
+            append_history("model", note);
+            emit_event("message", "model", note);
+        }
+        return handled;
+    };
+
     bool fatal_error = false;
     std::string pending_voice_greeting;
     while (running_.load() && !session_abort_.load()) {
+        if (cfg_snap.gemini_api_key.empty()) {
+            if (!run_offline_wake_fallback()) {
+                set_error("Не задан Gemini API ключ (настройте в Web UI -> Алиса)", !announcement);
+                fatal_error = true;
+            }
+            break;
+        }
         AssistantConfig eff_cfg = cfg_snap;
         eff_cfg.google_search = cur_google_search;
         const std::string setup_json_str = build_setup_json(eff_cfg, announcement, src == TriggerSource::Remote).dump(-1);
@@ -1666,8 +1884,10 @@ void AssistantManager::session_worker(uint64_t sid,
                      cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost);
                 continue;
             }
-            set_error("Подключение к Gemini: " + err, src != TriggerSource::Text);
-            fatal_error = true;
+            if (!run_offline_wake_fallback()) {
+                set_error("Подключение к Gemini: " + err, src != TriggerSource::Text);
+                fatal_error = true;
+            }
             break;
         }
 
@@ -1682,8 +1902,10 @@ void AssistantManager::session_worker(uint64_t sid,
                 continue;
             }
             if (!session_abort_.load() && running_.load()) {
-                set_error("Не удалось отправить setup в Gemini Live", src != TriggerSource::Text);
-                fatal_error = true;
+                if (!run_offline_wake_fallback()) {
+                    set_error("Не удалось отправить setup в Gemini Live", src != TriggerSource::Text);
+                    fatal_error = true;
+                }
             }
             break;
         }
@@ -1792,12 +2014,22 @@ void AssistantManager::session_worker(uint64_t sid,
             }
 
             if (const auto* tc = msg.get("toolCall"); tc && tc->is_obj()) {
-                flush_live_user();
+                const auto* fcalls = tc->get("functionCalls");
+                bool has_media_or_bt_call = false;
+                if (fcalls && fcalls->is_arr()) {
+                    for (const auto& fc : fcalls->arr_val) {
+                        std::string fn = fc.get("name") ? fc.get("name")->as_str() : "";
+                        if (fn == "music_control" || fn == "bluetooth_control") {
+                            has_media_or_bt_call = true;
+                            break;
+                        }
+                    }
+                }
+                flush_live_user(!has_media_or_bt_call);
                 had_interaction = true;
                 model_turn_done = false;
                 set_state(AssistantState::Thinking);
 
-                const auto* fcalls = tc->get("functionCalls");
                 if (fcalls && fcalls->is_arr()) {
                     json::Value fresps = json::Value::make_arr();
                     for (const auto& fc : fcalls->arr_val) {
@@ -1813,8 +2045,36 @@ void AssistantManager::session_worker(uint64_t sid,
                             res["ok"] = json::Value::make_bool(false);
                             res["error"] = json::Value::make_str("Пользователь просит завершить диалог, а не выключать устройство.");
                             res["stopSession"] = json::Value::make_bool(true);
+                        } else if (name == "manage_timer" &&
+                                   (args.get("action") ? args.get("action")->as_str() : "") == "set") {
+                            std::string last_u;
+                            std::string last_m;
+                            {
+                                std::lock_guard<std::mutex> lk(hist_mu_);
+                                last_u = utf8_to_lower_ru(last_user_text_);
+                                last_m = utf8_to_lower_ru(last_model_text_);
+                            }
+                            if (should_reject_timer_without_context(last_u, last_m)) {
+                                LOGW("Assistant", "Blocked speculative manage_timer on ambiguous utterance: '%s'",
+                                     last_u.c_str());
+                                res = json::Value::make_obj();
+                                res["ok"] = json::Value::make_bool(false);
+                                res["error"] = json::Value::make_str(
+                                    "Не слышно слов «таймер», «минуты» или «секунды» (возможно имелась в виду громкость set_volume). "
+                                    "Не запускай таймер наугад — кратко спроси пользователя, поставить громкость или таймер.");
+                            } else {
+                                res = cb_.execute_tool ? cb_.execute_tool(name, args) : json::Value::make_obj();
+                            }
+                        } else if (name == "music_control" && fast_music_handled_this_turn) {
+                            res = json::Value::make_obj();
+                            res["ok"] = json::Value::make_bool(true);
+                            res["alreadyExecuted"] = json::Value::make_bool(true);
+                            res["stopSession"] = json::Value::make_bool(true);
                         } else {
                             res = cb_.execute_tool ? cb_.execute_tool(name, args) : json::Value::make_obj();
+                            if (name == "music_control" && res.get("ok") && res.get("ok")->as_bool(false)) {
+                                fast_music_handled_this_turn = true;
+                            }
                         }
                         if (const auto* ss = res.get("stopSession"); ss && ss->as_bool(false)) {
                             stop_after_turn = true;
@@ -1872,6 +2132,7 @@ void AssistantManager::session_worker(uint64_t sid,
                     quiet_reply_active_.store(false);
                     quiet_speech = {};
                     reply_started = false;
+                    fast_music_handled_this_turn = false;
                     listen_idle_since = std::chrono::steady_clock::now();
                     listen_unconfirmed_since = listen_idle_since;
                     set_state(AssistantState::Listening);
@@ -1976,6 +2237,7 @@ void AssistantManager::session_worker(uint64_t sid,
                     model_turn_done = true;
                     awaiting_playback_drain = !silent_turn;
                     silent_turn = false;
+                    fast_music_handled_this_turn = false;
                     listen_idle_since = std::chrono::steady_clock::now();
                 }
             }
@@ -1984,9 +2246,14 @@ void AssistantManager::session_worker(uint64_t sid,
 
         while (running_.load() && !session_abort_.load() && ws.is_connected()) {
             // 1. Poll / read incoming frames cleanly without stalling outgoing TX
+            bool has_tx_backlog = false;
+            {
+                std::lock_guard<std::mutex> lk(tx_mu_);
+                has_tx_backlog = (tx_pcm_.size() > kTxChunkSamples);
+            }
             WsFrame frame;
             std::string rerr;
-            WsRecvStatus rst = ws.recv_frame(frame, 20, rerr);
+            WsRecvStatus rst = ws.recv_frame(frame, has_tx_backlog ? 10 : 20, rerr);
             while (true) {
                 if (rst == WsRecvStatus::Frame) {
                     if (frame.opcode == 0x01 || frame.opcode == 0x02) {
@@ -2032,6 +2299,10 @@ void AssistantManager::session_worker(uint64_t sid,
                         retry_without_search = true;
                         break;
                     }
+                    if (!setup_complete && !had_interaction && run_offline_wake_fallback()) {
+                        session_done = true;
+                        break;
+                    }
                     if (!setup_complete || (frame.close_code != 1000 && frame.close_code != 0)) {
                         set_error("Gemini close " + std::to_string(frame.close_code) +
                                       (close_reason.empty() ? "" : (": " + close_reason)),
@@ -2049,8 +2320,12 @@ void AssistantManager::session_worker(uint64_t sid,
                         break;
                     }
                     if (!session_abort_.load() && running_.load()) {
-                        set_error("WebSocket чтение: " + rerr, src != TriggerSource::Text);
-                        fatal_error = true;
+                        if (!setup_complete && !had_interaction && run_offline_wake_fallback()) {
+                            session_done = true;
+                        } else {
+                            set_error("WebSocket чтение: " + rerr, src != TriggerSource::Text);
+                            fatal_error = true;
+                        }
                     }
                     break;
                 }
@@ -2067,6 +2342,8 @@ void AssistantManager::session_worker(uint64_t sid,
                              cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost,
                              !cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost);
                         retry_alternate = true;
+                    } else if (!had_interaction && run_offline_wake_fallback()) {
+                        session_done = true;
                     } else {
                         set_error("Таймаут setupComplete от Gemini Live", src != TriggerSource::Text);
                         fatal_error = true;
@@ -2091,50 +2368,10 @@ void AssistantManager::session_worker(uint64_t sid,
                 std::string ul_cmd = strip_wake_prefix(ul);
                 self_stop_requested = is_assistant_stop_request(ul);
                 if (self_stop_requested) stop_after_turn = true;
-                if (ul_cmd.find("спотифай") != std::string::npos || ul_cmd.find("spotify") != std::string::npos) {
-                    if (cb_.execute_tool) {
-                        json::Value margs = json::Value::make_obj();
-                        if (ul_cmd.find("открой") != std::string::npos || ul_cmd.find("запусти") != std::string::npos) {
-                            margs["action"] = json::Value::make_str("open_spotify");
-                        } else {
-                            margs["action"] = json::Value::make_str("play_spotify");
-                            margs["query"] = json::Value::make_str(t);
-                        }
-                        cb_.execute_tool("music_control", margs);
-                    }
-                } else if (ul_cmd == "пауза" || ul_cmd == "стоп" || ul_cmd == "останови" ||
-                           ul_cmd == "останови музыку" || ul_cmd == "поставь на паузу") {
-                    if (cb_.execute_tool) {
-                        json::Value margs = json::Value::make_obj();
-                        margs["action"] = json::Value::make_str("pause");
-                        cb_.execute_tool("music_control", margs);
-                    }
-                } else if (ul_cmd == "дальше" || ul_cmd == "следующий" || ul_cmd == "следующий трек" ||
-                           ul_cmd == "переключи" || ul_cmd == "пропусти трек") {
-                    if (cb_.execute_tool) {
-                        json::Value margs = json::Value::make_obj();
-                        margs["action"] = json::Value::make_str("next");
-                        cb_.execute_tool("music_control", margs);
-                    }
-                } else if (ul_cmd == "назад" || ul_cmd == "предыдущий" || ul_cmd == "предыдущий трек") {
-                    if (cb_.execute_tool) {
-                        json::Value margs = json::Value::make_obj();
-                        margs["action"] = json::Value::make_str("prev");
-                        cb_.execute_tool("music_control", margs);
-                    }
-                } else if (ul_cmd == "продолжи" || ul_cmd == "продолжи музыку" || ul_cmd == "возобнови" || ul_cmd == "играй") {
-                    if (cb_.execute_tool) {
-                        json::Value margs = json::Value::make_obj();
-                        margs["action"] = json::Value::make_str("play");
-                        cb_.execute_tool("music_control", margs);
-                    }
-                } else if (ul_cmd == "включи музыку" || ul_cmd == "включить музыку" || ul_cmd == "поставь музыку" ||
-                           ul_cmd == "сыграй музыку" || ul_cmd == "давай музыку" || ul_cmd == "включи мою волну") {
-                    if (cb_.execute_tool) {
-                        json::Value margs = json::Value::make_obj();
-                        margs["action"] = json::Value::make_str("play_my_wave");
-                        cb_.execute_tool("music_control", margs);
-                    }
+                json::Value margs;
+                if (cb_.execute_tool && match_fast_music_intent(t, ul_cmd, margs)) {
+                    fast_music_handled_this_turn = true;
+                    cb_.execute_tool("music_control", margs);
                 }
                 set_state(AssistantState::Thinking);
                 if (!send_client_text(t)) {
@@ -2145,15 +2382,20 @@ void AssistantManager::session_worker(uint64_t sid,
             }
             if (fatal_error) break;
 
-            // 3. Send buffered 16 kHz PCM audio (chunked in ~100 ms frames)
+            // 3. Send buffered 16 kHz PCM audio (chunked in ~100 ms frames; pace large connect backlogs gently)
             bool speaking_now = (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active());
             if (!announcement && !(src == TriggerSource::Text && !had_interaction)) {
                 std::vector<int16_t> pcm_batch;
                 {
                     std::lock_guard<std::mutex> lk(tx_mu_);
+                    constexpr size_t kMaxBurstSamples = kTxChunkSamples * 3;
                     bool time_due = !tx_pcm_.empty() &&
                                     (now - last_pcm_flush_tp >= std::chrono::milliseconds(110));
-                    if (tx_pcm_.size() >= kTxChunkSamples || time_due) {
+                    if (tx_pcm_.size() > kMaxBurstSamples) {
+                        pcm_batch.assign(tx_pcm_.begin(), tx_pcm_.begin() + kMaxBurstSamples);
+                        tx_pcm_.erase(tx_pcm_.begin(), tx_pcm_.begin() + kMaxBurstSamples);
+                        last_pcm_flush_tp = now;
+                    } else if (tx_pcm_.size() >= kTxChunkSamples || time_due) {
                         pcm_batch.swap(tx_pcm_);
                         last_pcm_flush_tp = now;
                     }
@@ -2205,6 +2447,7 @@ void AssistantManager::session_worker(uint64_t sid,
                     quiet_reply_active_.store(false);
                     quiet_speech = {};
                     reply_started = false;
+                    fast_music_handled_this_turn = false;
                     if (stop_after_turn || go_away_received || cfg_snap.follow_up_sec <= 0) {
                         LOGI("Assistant", "Session complete after turn (stop=%d, goAway=%d)",
                              stop_after_turn ? 1 : 0, go_away_received ? 1 : 0);

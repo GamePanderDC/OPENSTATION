@@ -123,12 +123,13 @@ private:
     bool aec_x_clean_ = true;
     Hpf95State hp_mic_;
     Hpf95State hp_ref_;
-    float agc_gain_ = 1.0f;
-    float agc_noise_floor_ = 55.0f;
+    float agc_gain_ = 1.6f;
+    float agc_noise_floor_ = 75.0f;
     int agc_hold_frames_ = 0;
+    int agc_speech_consec_ = 0;
     int cap_warmup_frames_ = 48;
-    std::atomic<float> last_agc_gain_{1.0f};
-    std::atomic<float> last_noise_floor_{55.0f};
+    std::atomic<float> last_agc_gain_{1.6f};
+    std::atomic<float> last_noise_floor_{75.0f};
     bool mic_spec_zero_sent_ = false;
 
     double resamp_phase_ = 0.0;

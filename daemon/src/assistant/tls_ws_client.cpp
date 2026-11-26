@@ -19,12 +19,15 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <memory>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace openstation {
 
@@ -46,6 +49,98 @@ bool ensure_psa_initialized() {
     });
     return g_psa_ok;
 }
+
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C)
+struct CachedTlsSession {
+    std::vector<uint8_t> blob;
+    std::chrono::steady_clock::time_point expires_at;
+};
+
+std::mutex g_tls_sess_mu;
+std::unordered_map<std::string, CachedTlsSession> g_tls_sess_cache;
+std::unordered_map<const mbedtls_ssl_context*, std::string> g_active_ssl_keys;
+
+void register_active_ssl_key(const mbedtls_ssl_context* ssl, const std::string& key) {
+    std::lock_guard<std::mutex> lk(g_tls_sess_mu);
+    g_active_ssl_keys[ssl] = key;
+}
+
+void unregister_active_ssl_key(const mbedtls_ssl_context* ssl) {
+    std::lock_guard<std::mutex> lk(g_tls_sess_mu);
+    g_active_ssl_keys.erase(ssl);
+}
+
+void erase_cached_tls_session(const std::string& key) {
+    std::lock_guard<std::mutex> lk(g_tls_sess_mu);
+    g_tls_sess_cache.erase(key);
+}
+
+bool load_cached_tls_session(const std::string& key, mbedtls_ssl_context* ssl) {
+    std::vector<uint8_t> blob;
+    {
+        std::lock_guard<std::mutex> lk(g_tls_sess_mu);
+        auto it = g_tls_sess_cache.find(key);
+        if (it == g_tls_sess_cache.end()) return false;
+        if (std::chrono::steady_clock::now() >= it->second.expires_at) {
+            g_tls_sess_cache.erase(it);
+            return false;
+        }
+        blob = it->second.blob;
+    }
+    if (blob.empty()) return false;
+    mbedtls_ssl_session sess;
+    mbedtls_ssl_session_init(&sess);
+    int rc = mbedtls_ssl_session_load(&sess, blob.data(), blob.size());
+    bool ok = (rc == 0 && mbedtls_ssl_set_session(ssl, &sess) == 0);
+    mbedtls_ssl_session_free(&sess);
+    if (!ok) {
+        erase_cached_tls_session(key);
+    }
+    return ok;
+}
+
+void save_tls_session_for_ctx(const mbedtls_ssl_context* ssl, const std::string& explicit_key = "") {
+    std::string key = explicit_key;
+    if (key.empty()) {
+        std::lock_guard<std::mutex> lk(g_tls_sess_mu);
+        auto it = g_active_ssl_keys.find(ssl);
+        if (it == g_active_ssl_keys.end()) return;
+        key = it->second;
+    }
+    if (key.empty()) return;
+
+    mbedtls_ssl_session sess;
+    mbedtls_ssl_session_init(&sess);
+    if (mbedtls_ssl_get_session(ssl, &sess) != 0) {
+        mbedtls_ssl_session_free(&sess);
+        return;
+    }
+    size_t olen = 0;
+    int rc = mbedtls_ssl_session_save(&sess, nullptr, 0, &olen);
+    if ((rc == 0 || rc == MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL) && olen > 0 && olen <= 65536U) {
+        std::vector<uint8_t> blob(olen);
+        size_t written = 0;
+        rc = mbedtls_ssl_session_save(&sess, blob.data(), blob.size(), &written);
+        if (rc == 0 && written > 0) {
+            blob.resize(written);
+            const size_t blob_sz = blob.size();
+            bool first_cache = false;
+            {
+                std::lock_guard<std::mutex> lk(g_tls_sess_mu);
+                first_cache = (g_tls_sess_cache.find(key) == g_tls_sess_cache.end());
+                g_tls_sess_cache[key] = CachedTlsSession{
+                    std::move(blob),
+                    std::chrono::steady_clock::now() + std::chrono::hours(6)
+                };
+            }
+            if (first_cache) {
+                LOGI("TlsWs", "Cached TLS session ticket for %s (%zu B)", key.c_str(), blob_sz);
+            }
+        }
+    }
+    mbedtls_ssl_session_free(&sess);
+}
+#endif
 
 std::string mbed_err_str(int code) {
     char buf[160];
@@ -145,12 +240,140 @@ std::string sockaddr_to_str(const struct sockaddr* sa) {
     return buf[0] ? std::string(buf) : std::string("?");
 }
 
+struct ResolvedAddr {
+    struct sockaddr_storage sa {};
+    socklen_t len = 0;
+    int family = AF_UNSPEC;
+    int socktype = SOCK_STREAM;
+    int protocol = 0;
+    std::string ip_str;
+};
+
+struct DnsCacheEntry {
+    std::vector<ResolvedAddr> addrs;
+    std::chrono::steady_clock::time_point expires_at{};
+};
+
+std::mutex g_dns_mu;
+std::unordered_map<std::string, DnsCacheEntry> g_dns_cache;
+
+std::mutex g_ws_ca_mu;
+std::unordered_map<std::string, std::unique_ptr<mbedtls_x509_crt>> g_ws_ca_cache;
+
+mbedtls_x509_crt* get_shared_ws_ca_chain(const std::string& ca_pem_path) {
+    std::lock_guard<std::mutex> lk(g_ws_ca_mu);
+    auto it = g_ws_ca_cache.find(ca_pem_path);
+    if (it != g_ws_ca_cache.end()) {
+        return it->second.get();
+    }
+    auto chain = std::make_unique<mbedtls_x509_crt>();
+    mbedtls_x509_crt_init(chain.get());
+    int loaded_certs = 0;
+    if (!ca_pem_path.empty() && access(ca_pem_path.c_str(), R_OK) == 0) {
+        int r = mbedtls_x509_crt_parse_file(chain.get(), ca_pem_path.c_str());
+        if (r >= 0) {
+            loaded_certs++;
+        } else {
+            LOGW("TlsWs", "CA file parse partial/failed (%s): %d", ca_pem_path.c_str(), r);
+        }
+    }
+    {
+        int r = mbedtls_x509_crt_parse(
+            chain.get(),
+            reinterpret_cast<const unsigned char*>(kFallbackCaRootsPem),
+            sizeof(kFallbackCaRootsPem));
+        if (r >= 0) {
+            loaded_certs++;
+        }
+    }
+    if (loaded_certs == 0) {
+        mbedtls_x509_crt_free(chain.get());
+        return nullptr;
+    }
+    mbedtls_x509_crt* ptr = chain.get();
+    g_ws_ca_cache.emplace(ca_pem_path, std::move(chain));
+    return ptr;
+}
+
+int connect_tcp_addrs(const std::vector<ResolvedAddr>& order,
+                      const std::string& host,
+                      int port,
+                      int timeout_ms,
+                      const std::atomic<bool>& abort_req,
+                      std::string& connected_ip_out,
+                      std::string& err_out) {
+    int last_err = ETIMEDOUT;
+    for (const auto& r : order) {
+        if (abort_req.load()) {
+            err_out = "aborted";
+            return -1;
+        }
+        int fd = socket(r.family, r.socktype, r.protocol);
+        if (fd < 0) {
+            last_err = errno;
+            continue;
+        }
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        set_nonblock(fd);
+
+        int rc = ::connect(fd, reinterpret_cast<const struct sockaddr*>(&r.sa), r.len);
+        if (rc == 0) {
+            connected_ip_out = r.ip_str;
+            return fd;
+        }
+        if (errno != EINPROGRESS) {
+            last_err = errno;
+            LOGW("TlsWs", "TCP connect %s (%s:%d) failed immediately: %s",
+                 host.c_str(), r.ip_str.c_str(), port, strerror(last_err));
+            ::close(fd);
+            continue;
+        }
+
+        int per_addr_ms = std::min(timeout_ms, 4000);
+        int pr = wait_fd_poll(fd, POLLOUT, per_addr_ms, abort_req);
+        if (pr > 0) {
+            int so_err = 0;
+            socklen_t sl = sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0) {
+                connected_ip_out = r.ip_str;
+                return fd;
+            }
+            last_err = (so_err != 0) ? so_err : ECONNREFUSED;
+        } else {
+            last_err = (pr == -2) ? ECANCELED : ETIMEDOUT;
+        }
+        LOGW("TlsWs", "TCP connect %s (%s:%d) failed: %s",
+             host.c_str(), r.ip_str.c_str(), port, strerror(last_err));
+        ::close(fd);
+    }
+
+    err_out = std::string("TCP connect failed: ") + strerror(last_err);
+    return -1;
+}
+
 int connect_tcp_nonblock(const std::string& host,
                          int port,
                          int timeout_ms,
                          const std::atomic<bool>& abort_req,
                          std::string& connected_ip_out,
                          std::string& err_out) {
+    const std::string cache_key = host + ":" + std::to_string(port);
+    std::vector<ResolvedAddr> cached;
+    {
+        std::lock_guard<std::mutex> lk(g_dns_mu);
+        auto it = g_dns_cache.find(cache_key);
+        if (it != g_dns_cache.end() && std::chrono::steady_clock::now() < it->second.expires_at) {
+            cached = it->second.addrs;
+        }
+    }
+    if (!cached.empty()) {
+        int fd = connect_tcp_addrs(cached, host, port, timeout_ms, abort_req, connected_ip_out, err_out);
+        if (fd >= 0 || abort_req.load()) return fd;
+        std::lock_guard<std::mutex> lk(g_dns_mu);
+        g_dns_cache.erase(cache_key);
+    }
+
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -166,65 +389,30 @@ int connect_tcp_nonblock(const std::string& host,
     }
 
     // Prefer IPv4 first if IPv6 route isn't active on the local Wi-Fi AP
-    std::vector<struct addrinfo*> order;
-    for (struct addrinfo* p = res; p; p = p->ai_next) {
-        if (p->ai_family == AF_INET) order.push_back(p);
-    }
-    for (struct addrinfo* p = res; p; p = p->ai_next) {
-        if (p->ai_family != AF_INET) order.push_back(p);
-    }
-
-    int last_err = ETIMEDOUT;
-    for (struct addrinfo* p : order) {
-        if (abort_req.load()) {
-            freeaddrinfo(res);
-            err_out = "aborted";
-            return -1;
-        }
-        std::string ip_str = sockaddr_to_str(p->ai_addr);
-        int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-        if (fd < 0) {
-            last_err = errno;
-            continue;
-        }
-        set_nonblock(fd);
-
-        int rc = ::connect(fd, p->ai_addr, p->ai_addrlen);
-        if (rc == 0) {
-            connected_ip_out = ip_str;
-            freeaddrinfo(res);
-            return fd;
-        }
-        if (errno != EINPROGRESS) {
-            last_err = errno;
-            LOGW("TlsWs", "TCP connect %s (%s:%d) failed immediately: %s",
-                 host.c_str(), ip_str.c_str(), port, strerror(last_err));
-            ::close(fd);
-            continue;
-        }
-
-        int per_addr_ms = std::min(timeout_ms, 4000);
-        int pr = wait_fd_poll(fd, POLLOUT, per_addr_ms, abort_req);
-        if (pr > 0) {
-            int so_err = 0;
-            socklen_t sl = sizeof(so_err);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0) {
-                connected_ip_out = ip_str;
-                freeaddrinfo(res);
-                return fd;
+    std::vector<ResolvedAddr> order;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (struct addrinfo* p = res; p; p = p->ai_next) {
+            if ((pass == 0 && p->ai_family == AF_INET) || (pass == 1 && p->ai_family != AF_INET)) {
+                if (!p->ai_addr || p->ai_addrlen > sizeof(struct sockaddr_storage)) continue;
+                ResolvedAddr ra;
+                std::memcpy(&ra.sa, p->ai_addr, p->ai_addrlen);
+                ra.len = static_cast<socklen_t>(p->ai_addrlen);
+                ra.family = p->ai_family;
+                ra.socktype = p->ai_socktype;
+                ra.protocol = p->ai_protocol;
+                ra.ip_str = sockaddr_to_str(p->ai_addr);
+                order.push_back(std::move(ra));
             }
-            last_err = (so_err != 0) ? so_err : ECONNREFUSED;
-        } else {
-            last_err = (pr == -2) ? ECANCELED : ETIMEDOUT;
         }
-        LOGW("TlsWs", "TCP connect %s (%s:%d) failed: %s",
-             host.c_str(), ip_str.c_str(), port, strerror(last_err));
-        ::close(fd);
     }
-
     freeaddrinfo(res);
-    err_out = std::string("TCP connect failed: ") + strerror(last_err);
-    return -1;
+
+    int fd = connect_tcp_addrs(order, host, port, timeout_ms, abort_req, connected_ip_out, err_out);
+    if (fd >= 0 && !order.empty()) {
+        std::lock_guard<std::mutex> lk(g_dns_mu);
+        g_dns_cache[cache_key] = DnsCacheEntry{std::move(order), std::chrono::steady_clock::now() + std::chrono::seconds(60)};
+    }
+    return fd;
 }
 
 std::string to_lower_ascii(std::string s) {
@@ -287,6 +475,9 @@ int TlsWsClient::bio_recv(void* ctx, unsigned char* buf, size_t len) {
 
 void TlsWsClient::cleanup_tls() {
     if (tls_inited_) {
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C)
+        unregister_active_ssl_key(&ssl_);
+#endif
         mbedtls_ssl_free(&ssl_);
         mbedtls_ssl_config_free(&conf_);
         mbedtls_x509_crt_free(&cacert_);
@@ -365,26 +556,9 @@ bool TlsWsClient::connect(const std::string& host,
         return false;
     }
 
-    // Load CA bundle from disk if available, plus built-in fallback Google/DigiCert/ISRG roots
-    int loaded_certs = 0;
-    if (!ca_pem_path.empty() && access(ca_pem_path.c_str(), R_OK) == 0) {
-        int r = mbedtls_x509_crt_parse_file(&cacert_, ca_pem_path.c_str());
-        if (r >= 0) {
-            loaded_certs++;
-        } else {
-            LOGW("TlsWs", "CA file parse partial/failed (%s): %d", ca_pem_path.c_str(), r);
-        }
-    }
-    {
-        int r = mbedtls_x509_crt_parse(
-            &cacert_,
-            reinterpret_cast<const unsigned char*>(kFallbackCaRootsPem),
-            sizeof(kFallbackCaRootsPem));
-        if (r >= 0) {
-            loaded_certs++;
-        }
-    }
-    if (loaded_certs == 0) {
+    // Reuse process-wide cached CA chain to avoid re-parsing ~220 KB cacert.pem on every wake word.
+    mbedtls_x509_crt* shared_ca = get_shared_ws_ca_chain(ca_pem_path);
+    if (!shared_ca) {
         err_out = "No valid CA certificates loaded";
         cleanup_tls();
         return false;
@@ -401,8 +575,17 @@ bool TlsWsClient::connect(const std::string& host,
     }
 
     mbedtls_ssl_conf_authmode(&conf_, MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_ssl_conf_ca_chain(&conf_, &cacert_, nullptr);
+    mbedtls_ssl_conf_ca_chain(&conf_, shared_ca, nullptr);
     mbedtls_ssl_conf_rng(&conf_, mbedtls_ctr_drbg_random, &ctr_drbg_);
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C)
+    mbedtls_ssl_conf_session_tickets(&conf_, MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+    mbedtls_ssl_conf_tls13_key_exchange_modes(
+        &conf_, MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_ALL);
+    mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(
+        &conf_, MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
+#endif
+#endif
 
     rc = mbedtls_ssl_setup(&ssl_, &conf_);
     if (rc != 0) {
@@ -418,6 +601,13 @@ bool TlsWsClient::connect(const std::string& host,
         return false;
     }
 
+    const std::string sess_cache_key = host + ":" + std::to_string(port);
+    bool used_cached_session = false;
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C)
+    register_active_ssl_key(&ssl_, sess_cache_key);
+    used_cached_session = load_cached_tls_session(sess_cache_key, &ssl_);
+#endif
+
     mbedtls_ssl_set_bio(&ssl_, this, &TlsWsClient::bio_send, &TlsWsClient::bio_recv, nullptr);
 
     // TLS handshake
@@ -425,11 +615,18 @@ bool TlsWsClient::connect(const std::string& host,
     while (!abort_req_.load()) {
         rc = mbedtls_ssl_handshake(&ssl_);
         if (rc == 0) break;
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C)
+        if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            save_tls_session_for_ctx(&ssl_, sess_cache_key);
+            continue;
+        }
+#endif
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
             int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                            hs_deadline - std::chrono::steady_clock::now())
                                            .count());
             if (rem <= 0) {
+                if (used_cached_session) erase_cached_tls_session(sess_cache_key);
                 err_out = "TLS handshake timed out";
                 cleanup_tls();
                 return false;
@@ -437,12 +634,14 @@ bool TlsWsClient::connect(const std::string& host,
             short ev = (rc == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN;
             int pr = wait_fd_poll(fd, ev, rem, abort_req_);
             if (pr <= 0) {
+                if (used_cached_session) erase_cached_tls_session(sess_cache_key);
                 err_out = (pr == -2) ? "aborted" : "TLS handshake poll timeout/error";
                 cleanup_tls();
                 return false;
             }
             continue;
         }
+        if (used_cached_session) erase_cached_tls_session(sess_cache_key);
         uint32_t vflags = mbedtls_ssl_get_verify_result(&ssl_);
         char vbuf[256] = {};
         if (vflags != 0) {
@@ -461,12 +660,17 @@ bool TlsWsClient::connect(const std::string& host,
 
     uint32_t verify_res = mbedtls_ssl_get_verify_result(&ssl_);
     if (verify_res != 0) {
+        if (used_cached_session) erase_cached_tls_session(sess_cache_key);
         char vbuf[256] = {};
         mbedtls_x509_crt_verify_info(vbuf, sizeof(vbuf), "", verify_res);
         err_out = std::string("CA verification failed: ") + vbuf;
         cleanup_tls();
         return false;
     }
+
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C)
+    save_tls_session_for_ctx(&ssl_, sess_cache_key);
+#endif
 
     if (tls_probe_only) {
         cleanup_tls();
@@ -570,7 +774,8 @@ bool TlsWsClient::connect(const std::string& host,
     }
 
     connected_.store(true);
-    LOGI("TlsWs", "Connected wss://%s:%d (%s)", host.c_str(), port, mbedtls_ssl_get_version(&ssl_));
+    LOGI("TlsWs", "Connected wss://%s:%d (%s, cachedTicket=%d)",
+         host.c_str(), port, mbedtls_ssl_get_version(&ssl_), used_cached_session ? 1 : 0);
     return true;
 }
 
@@ -583,6 +788,12 @@ bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms)
             off += static_cast<size_t>(rc);
             continue;
         }
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C)
+        if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            save_tls_session_for_ctx(&ssl_);
+            continue;
+        }
+#endif
         if (rc == MBEDTLS_ERR_SSL_WANT_WRITE || rc == MBEDTLS_ERR_SSL_WANT_READ) {
             int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                            deadline - std::chrono::steady_clock::now())
@@ -611,9 +822,10 @@ bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms)
 int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& out_err) {
     out_err = 0;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+    bool retry_read_now = false;
     while (!abort_req_.load()) {
         // Check if MbedTLS already has decrypted application bytes ready without touching the socket
-        if (mbedtls_ssl_get_bytes_avail(&ssl_) == 0) {
+        if (!retry_read_now && mbedtls_ssl_get_bytes_avail(&ssl_) == 0) {
             int fd = sock_fd_.load();
             if (fd < 0) {
                 out_err = MBEDTLS_ERR_NET_RECV_FAILED;
@@ -633,11 +845,19 @@ int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& ou
                 return -1;
             }
         }
+        retry_read_now = false;
 
         int rc = mbedtls_ssl_read(&ssl_, dst, cap);
         if (rc > 0) {
             return rc;
         }
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C)
+        if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            save_tls_session_for_ctx(&ssl_);
+            retry_read_now = true;
+            continue;
+        }
+#endif
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
             if (timeout_ms == 0) return 0;
             continue;

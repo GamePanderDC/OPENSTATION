@@ -127,4 +127,34 @@ inline std::string normalize_device_power_action(const std::string& raw) {
     return raw;
 }
 
+inline bool should_reject_timer_without_context(const std::string& user_lower_ru,
+                                                const std::string& model_lower_ru) {
+    if (user_lower_ru.empty()) return false;
+    auto has_any = [](const std::string& hay, std::initializer_list<const char*> needles) {
+        for (const char* n : needles) {
+            if (hay.find(n) != std::string::npos) return true;
+        }
+        return false;
+    };
+    const bool explicit_timer = has_any(user_lower_ru, {
+        "таймер", "тайм", "будильн", "напомн", "засек", "timer", "alarm", "remind"
+    });
+    const bool explicit_volume = has_any(user_lower_ru, {
+        "громкост", "громче", "погромч", "тише", "потиш", "звук", "volume"
+    });
+    if (explicit_volume && !explicit_timer) {
+        return true;
+    }
+    const bool has_time_unit = has_any(user_lower_ru, {
+        "минут", "секунд", "час", "через", "полчас", "minute", "second", "hour"
+    });
+    if (explicit_timer || has_time_unit) {
+        return false;
+    }
+    const bool model_asked_timer = has_any(model_lower_ru, {
+        "таймер", "timer", "на сколько"
+    });
+    return !model_asked_timer;
+}
+
 } // namespace openstation

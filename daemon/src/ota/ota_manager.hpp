@@ -52,6 +52,7 @@ public:
     bool is_busy() const;
 
     BootAnimOpResult apply_uploaded_bootanimation(const void* data, size_t len);
+    BootAnimOpResult apply_uploaded_bootanimation_file(const std::string& path);
     BootAnimOpResult restore_stock_bootanimation();
     BootAnimOpResult install_openstation_bootanimation_sync();
 
@@ -111,6 +112,7 @@ private:
     int64_t local_bootanim_size_ = 0;
     std::string bootanim_mode_ = "stock"; // openstation, stock, custom, missing
     bool bootanim_has_stock_backup_ = false;
+    bool custom_build_ = false;
 
     OtaArtifactInfo remote_daemon_;
     OtaArtifactInfo remote_launcher_;

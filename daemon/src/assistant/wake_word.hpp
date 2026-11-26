@@ -22,6 +22,7 @@ struct WakeWordSettings {
     int num_threads = 1;
     int mic_sensitivity = 85;
     bool quick_commands = false;
+    bool night_quiet_mode = false;
 };
 
 class WakeWordEngine {
