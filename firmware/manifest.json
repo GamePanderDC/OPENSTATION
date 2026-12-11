@@ -3,14 +3,14 @@
   "device": "yandexstation_2",
   "version": "1.6.32",
   "autonomous": true,
-  "changelog": "Плеер Spotify с поиском, плейлистами и избранным. Выбор сервиса на ТВ и в веб-пульте.",
-  "buildTimeUtc": "2026-11-18T23:38:17Z",
+  "changelog": "Плеер Spotify, Realtek UART BT, защита от ложных срабатываний Алисы, ночной EQ/LED, PIN-авторизация и 24ч графики HA.",
+  "buildTimeUtc": "2026-12-11T23:11:00Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 3390208,
-      "sha256": "00cf66fc1ff322ccc064474e831938c0765a20dd71fb5ca69c3b11725c06133e",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.32/openstationd"
+      "size": 3923632,
+      "sha256": "c9c91c86f6d04ef166070eeaa57b7992615e26f9d9514d77dbc921b1372dde2d",
+      "url": "https://raw.githubusercontent.com/GamePanderDC/OPENSTATION/main/firmware/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
