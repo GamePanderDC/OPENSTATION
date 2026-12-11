@@ -17,8 +17,8 @@ namespace openstation {
 struct WakeWordSettings {
     bool enabled = true;
     std::string keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
-    float threshold = 0.20f;
-    float score = 1.5f;
+    float threshold = 0.45f;
+    float score = 0.95f;
     int num_threads = 1;
     int mic_sensitivity = 85;
     bool quick_commands = false;

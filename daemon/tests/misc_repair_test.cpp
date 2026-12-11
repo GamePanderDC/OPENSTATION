@@ -68,6 +68,8 @@ openstation::hw::MiscPaths make_base_paths(const std::string& root) {
     p.sys_usb = root + "/sys/bus/usb/devices";
     p.sys_net = root + "/sys/class/net";
     p.sys_bluetooth = root + "/sys/class/bluetooth";
+    p.sys_rfkill = root + "/sys/class/rfkill";
+    p.dev_bt_uart = root + "/dev/ttyS1";
     p.misc_block_by_name = root + "/dev/block/misc";
     p.misc_block_fallback = root + "/dev/block/misc_fb";
     p.backup_path = root + "/data/misc_backup.img";
@@ -80,6 +82,7 @@ openstation::hw::MiscPaths make_base_paths(const std::string& root) {
     mkdir_p(p.sys_usb);
     mkdir_p(p.sys_net);
     mkdir_p(p.sys_bluetooth);
+    mkdir_p(p.sys_rfkill);
     return p;
 }
 
@@ -252,6 +255,24 @@ int main() {
         assert(rep.current_misc_revision == "00053");
         assert(reboots == 1);
         assert(read_bytes(p.misc_block_by_name) == mod53_img);
+    }
+
+    // 9. Healthy Realtek 8822ES board on rev376f using Android userspace UART BT (/dev/ttyS1 + rfkill0, no hci0)
+    {
+        auto p = make_base_paths(root + "/t_realtek_uart_bt");
+        write_file(p.sys_sdio + "/sdio:0001:1/vendor", "0x024c\n");
+        write_file(p.sys_sdio + "/sdio:0001:1/device", "0xa822\n");
+        write_file(p.sys_net + "/wlan0/operstate", "up\n");
+        write_file(p.sys_rfkill + "/rfkill0/type", "bluetooth\n");
+        write_file(p.dev_bt_uart, "");
+        write_file(p.proc_cmdline_path, "androidboot.hardware.amlogic_dt_id=g12a_s905x2_rev376f\n");
+
+        auto diag = diagnose_misc_status(p, false);
+        assert(diag.chip == WirelessChip::Realtek);
+        assert(diag.wifi_ok);
+        assert(diag.bt_ok);
+        assert(diag.dt_matches);
+        assert(!diag.needs_repair);
     }
 
     std::printf("ALL_MISC_REPAIR_TESTS_PASSED\n");

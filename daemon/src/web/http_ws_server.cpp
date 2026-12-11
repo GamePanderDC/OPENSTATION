@@ -149,12 +149,21 @@ bool HttpWsServer::start(int port, ApiHandler api_cb, WsCmdHandler ws_cb, WsAuth
     }
     int opt = 1;
     setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+    setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+#endif
 
     struct sockaddr_in addr {};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(static_cast<uint16_t>(port_));
-    if (bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+    int bind_rc = -1;
+    for (int attempt = 0; attempt < 15; ++attempt) {
+        bind_rc = bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+        if (bind_rc == 0 || errno != EADDRINUSE) break;
+        usleep(200000);
+    }
+    if (bind_rc < 0) {
         LOGE("HttpServer", "bind(:%d) failed: %s", port_, strerror(errno));
         ::close(listen_fd_);
         listen_fd_ = -1;

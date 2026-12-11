@@ -451,7 +451,15 @@ void AdbManager::ensure_android_settings(AdbLiveStatus& st, bool wifi_adb_enable
         "put_diff global install_non_market_apps 1\n"
         "put_diff global stay_on_while_plugged_in 7\n"
         "put_diff global wifi_sleep_policy 2\n" +
-        std::string(wifi_adb_enabled ? "put_diff global adb_enabled 1\n" : "") +
+        std::string(wifi_adb_enabled
+                        ? ("put_diff global adb_enabled 1\n"
+                           "iptables -C INPUT -p tcp --dport " + std::to_string(st.port) +
+                           " -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport " +
+                           std::to_string(st.port) + " -j ACCEPT 2>/dev/null || true\n"
+                           "ip6tables -C INPUT -p tcp --dport " + std::to_string(st.port) +
+                           " -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -p tcp --dport " +
+                           std::to_string(st.port) + " -j ACCEPT 2>/dev/null || true\n")
+                        : "") +
         "echo adb=$(settings get global adb_enabled 2>/dev/null | tr -d '\\r\\n')\n"
         "echo wsleep=$(settings get global wifi_sleep_policy 2>/dev/null | tr -d '\\r\\n')\n";
 

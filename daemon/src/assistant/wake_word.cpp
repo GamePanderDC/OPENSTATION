@@ -290,8 +290,8 @@ void WakeWordEngine::worker_loop() {
         const float sens_norm = std::clamp(cur.mic_sensitivity, 10, 100) / 100.0f;
         const float night_vad_boost = cur.night_quiet_mode ? 0.08f : 0.0f;
         const float night_kws_boost = cur.night_quiet_mode ? 0.06f : 0.0f;
-        const float vad_thr = std::clamp(0.32f - sens_norm * 0.16f + night_vad_boost, 0.14f, 0.50f);
-        const float eff_kws_thr = std::clamp(cur.threshold * (1.0f - sens_norm * 0.30f) + night_kws_boost, 0.12f, 0.42f);
+        const float vad_thr = std::clamp(0.36f - sens_norm * 0.16f + night_vad_boost, 0.18f, 0.54f);
+        const float eff_kws_thr = std::clamp(cur.threshold * (1.0f - sens_norm * 0.22f) + night_kws_boost, 0.12f, 0.70f);
 
         SherpaOnnxVadModelConfig vad_cfg {};
         memset(&vad_cfg, 0, sizeof(vad_cfg));
@@ -306,7 +306,7 @@ void WakeWordEngine::worker_loop() {
         vad_cfg.provider = "cpu";
         vad_cfg.debug = 0;
 
-        vad = g_sherpa.createVad(&vad_cfg, 6.0f);
+        vad = g_sherpa.createVad(&vad_cfg, 8.0f);
         if (!vad) {
             set_status("error: createVad failed");
             LOGE("WakeWord", "Failed to create Silero VAD");
@@ -427,6 +427,7 @@ void WakeWordEngine::worker_loop() {
     int music_cont_wins = 0;
     float avg_music_sq = 1.0e-4f;
     uint32_t vad_clr_cnt = 0;
+    uint32_t vad_unreset_wins = 0;
     uint32_t pb_poll_cnt = 0;
     auto last_trigger_tp = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     // Preserve the start of quiet words, then finish once the capture has a
@@ -520,6 +521,8 @@ void WakeWordEngine::worker_loop() {
             hangover_wins = 0;
             active_energy_wins = 0;
             music_cont_wins = 0;
+            vad_clr_cnt = 0;
+            vad_unreset_wins = 0;
             create_engines(cur_cfg);
             reset_playback_state();
         }
@@ -535,6 +538,8 @@ void WakeWordEngine::worker_loop() {
             hangover_wins = 0;
             active_energy_wins = 0;
             music_cont_wins = 0;
+            vad_clr_cnt = 0;
+            vad_unreset_wins = 0;
             if (vad) g_sherpa.vadReset(vad);
             if (kws && kws_stream) g_sherpa.resetKwsStream(kws, kws_stream);
             reset_playback_state();
@@ -598,6 +603,7 @@ void WakeWordEngine::worker_loop() {
                 if (vad_had_speech) {
                     g_sherpa.vadReset(vad);
                     vad_had_speech = false;
+                    vad_unreset_wins = 0;
                 }
                 active_energy_wins = 0;
                 music_cont_wins = 0;
@@ -613,24 +619,34 @@ void WakeWordEngine::worker_loop() {
             const bool run_vad = !speaker_playing || collect_commands;
             if (run_vad) {
                 g_sherpa.vadAccept(vad, win, static_cast<int32_t>(kVadWin));
+                ++vad_unreset_wins;
                 voiced = g_sherpa.vadDetected(vad) != 0;
                 if (voiced) {
                     vad_had_speech = true;
                     g_sherpa.vadClear(vad);
                 }
-                if (++vad_clr_cnt >= 64) { // ~2s of windows: keep Sherpa VAD circular buffer and segments bounded
+                if (vad_unreset_wins >= 200) { // ~6.4s cap: keep Sherpa VAD circular buffer well under 8.0s
+                    g_sherpa.vadClear(vad);
+                    g_sherpa.vadReset(vad);
+                    vad_had_speech = false;
+                    vad_clr_cnt = 0;
+                    vad_unreset_wins = 0;
+                } else if (++vad_clr_cnt >= 64) { // ~2s of windows: keep Sherpa VAD circular buffer and segments bounded
                     g_sherpa.vadClear(vad);
                     if (!voiced && !kws_active && !command_open && hangover_wins == 0) {
                         g_sherpa.vadReset(vad);
+                        vad_had_speech = false;
+                        vad_unreset_wins = 0;
                     }
                     vad_clr_cnt = 0;
                 }
             }
             if (speaker_playing) {
-                if (!run_vad && (vad_had_speech || vad_clr_cnt > 0)) {
+                if (!run_vad && (vad_had_speech || vad_clr_cnt > 0 || vad_unreset_wins > 0)) {
                     g_sherpa.vadReset(vad);
                     vad_had_speech = false;
                     vad_clr_cnt = 0;
+                    vad_unreset_wins = 0;
                 }
                 vad_speech_active_.store(collect_commands && voiced);
                 speech = true;
@@ -641,9 +657,9 @@ void WakeWordEngine::worker_loop() {
 
                 // Fallback acoustic energy gate in case external TV/BT room sound confuses Silero or far-field onset is soft.
                 const float energy_floor =
-                    quick_command_activity_threshold(noise_rms_.load(std::memory_order_relaxed)) / 32768.0f;
+                    (quick_command_activity_threshold(noise_rms_.load(std::memory_order_relaxed)) * 1.40f) / 32768.0f;
                 if (mean_sq > energy_floor * energy_floor) {
-                    if (++active_energy_wins >= 2) {
+                    if (++active_energy_wins >= 4) {
                         speech = true;
                         continuous_audio = true;
                     }

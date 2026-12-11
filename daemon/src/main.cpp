@@ -1941,7 +1941,7 @@ int main(int argc, char** argv) {
     };
 
     auto ha_domain_allowed = [](const std::string& d) {
-        static const char* kHaDomains[] = {"light", "switch", "fan", "cover", "climate", "vacuum",
+        static const char* kHaDomains[] = {"light", "switch", "fan", "cover", "climate", "water_heater", "vacuum",
                                            "media_player", "scene", "script", "sensor", "binary_sensor"};
         for (const char* x : kHaDomains) if (d == x) return true;
         return false;
@@ -2007,7 +2007,10 @@ int main(int argc, char** argv) {
                 return (x && x->is_str()) ? x->as_str() : std::string();
             };
             std::string dc = attr_str("device_class");
-            if (domain == "sensor" && dc != "temperature" && dc != "humidity" && dc != "illuminance" && dc != "power") continue;
+            std::string unit = attr_str("unit_of_measurement");
+            if (domain == "sensor" && dc != "temperature" && dc != "humidity" &&
+                dc != "illuminance" && dc != "power" &&
+                dc != "pressure" && dc != "atmospheric_pressure" && unit != "мм рт. ст.") continue;
             if (domain == "binary_sensor" && dc != "door" && dc != "window" && dc != "motion") continue;
             Value e = Value::make_obj();
             e["entity_id"] = Value::make_str(id);
@@ -2020,7 +2023,14 @@ int main(int argc, char** argv) {
             if (const auto* b = attrs->get("brightness"); domain == "light" && b && b->is_num()) {
                 e["brightness_pct"] = Value::make_int(std::lround(b->as_double(0.0) / 255.0 * 100.0));
             }
-            std::string unit = attr_str("unit_of_measurement");
+            if (domain == "water_heater" || domain == "climate") {
+                if (const auto* ct = attrs->get("current_temperature"); ct && ct->is_num()) {
+                    e["current_temperature"] = Value::make_int(std::lround(ct->as_double(0.0)));
+                }
+                if (const auto* tt = attrs->get("temperature"); tt && tt->is_num()) {
+                    e["temperature"] = Value::make_int(std::lround(tt->as_double(0.0)));
+                }
+            }
             if (!unit.empty()) e["unit"] = Value::make_str(unit);
             e["device_class"] = Value::make_str(dc);
             ents.push(std::move(e));
@@ -2042,6 +2052,9 @@ int main(int argc, char** argv) {
     };
 
     std::mutex config_apply_mu;
+    std::mutex dsp_sync_mu;
+    std::string last_synced_hw_eq;
+    bool hw_eq_bus_busy = false;
     auto apply_hw_config = [&](const DaemonConfig& c, bool /*hp_plugged*/) {
         const bool night_now = effective_night_mode(c);
         night_mode_active_state.store(night_now);
@@ -2055,21 +2068,62 @@ int main(int argc, char** argv) {
         leds.update_config(eff_ring, eff_scr);
         leds.set_mic_muted(c.audio.mic_muted);
 
-        mixer.set_bool("Woofer EQ Switch", c.audio.woofer_eq);
-        mixer.set_bool("Woofer DRC Switch", c.audio.woofer_eq ? c.audio.woofer_drc : false);
-        mixer.set_bool("Tweeters EQ Switch", c.audio.tweeters_eq);
-        mixer.set_bool("Tweeters DRC Switch", c.audio.tweeters_drc);
-        mixer.set_int("PDM HCIC shift gain (~ 6dB * value)", c.audio.pdm_gain, 0);
-        mixer.set_enum_idx("PDM Filter Mode", static_cast<unsigned int>(c.audio.pdm_filter));
-        mixer.set_enum("Loopback Enable", c.audio.loopback_enable ? "Enable" : "Disable");
+        bool night_hw_dsp_applied = false;
+        if (hardware_eq.supported()) {
+            const std::string target_dsp =
+                (night_now && c.night_mode.dim_leds && !c.audio.hardware_eq_profile.empty())
+                    ? "night"
+                    : c.audio.hardware_eq_profile;
+            std::lock_guard<std::mutex> dlk(dsp_sync_mu);
+            if (hw_eq_bus_busy) {
+                night_hw_dsp_applied = false;
+            } else if (!target_dsp.empty() && target_dsp != last_synced_hw_eq) {
+                json::Value req = (target_dsp == "night")
+                                      ? []() { json::Value o = json::Value::make_obj(); o["profile"] = json::Value::make_str("night"); return o; }()
+                                      : c.audio.hardware_eq_request();
+                auto pre_st = hardware_eq.status();
+                const bool can_restore = pre_st.get("canRestore") && pre_st.get("canRestore")->as_bool(false);
+                if (!(target_dsp == "original" && !can_restore)) {
+                    std::string hw_err;
+                    if (hardware_eq.apply(req, hw_err)) {
+                        last_synced_hw_eq = target_dsp;
+                        night_hw_dsp_applied = (target_dsp == "night");
+                        LOGI("Audio", "Applied %s hardware DSP profile: %s",
+                             night_now ? "night" : "day", target_dsp.c_str());
+                    } else {
+                        hw_eq_bus_busy = true;
+                        LOGI("Audio", "Hardware DSP sync skipped (%s); using software night EQ", hw_err.c_str());
+                    }
+                } else {
+                    last_synced_hw_eq = target_dsp;
+                }
+            } else {
+                night_hw_dsp_applied = (last_synced_hw_eq == "night");
+            }
+        }
+
+        AudioConfig eff_audio = c.audio;
+        if (night_now && c.night_mode.dim_leds && !night_hw_dsp_applied && eff_audio.eq_preset != "night") {
+            eff_audio.eq_preset = "night";
+            apply_eq_preset_defaults("night", eff_audio.eq_bands, eff_audio.bass_boost);
+            eff_audio.bass_boost = std::min(c.audio.bass_boost, 15);
+        }
+
+        mixer.set_bool("Woofer EQ Switch", eff_audio.woofer_eq);
+        mixer.set_bool("Woofer DRC Switch", eff_audio.woofer_eq ? eff_audio.woofer_drc : false);
+        mixer.set_bool("Tweeters EQ Switch", eff_audio.tweeters_eq);
+        mixer.set_bool("Tweeters DRC Switch", eff_audio.tweeters_drc);
+        mixer.set_int("PDM HCIC shift gain (~ 6dB * value)", eff_audio.pdm_gain, 0);
+        mixer.set_enum_idx("PDM Filter Mode", static_cast<unsigned int>(eff_audio.pdm_filter));
+        mixer.set_enum("Loopback Enable", eff_audio.loopback_enable ? "Enable" : "Disable");
         reapply_current_volume_and_route(true, true);
 
-        audio.update_config(c.audio);
-        audio.set_mic_muted(c.audio.mic_muted);
+        audio.update_config(eff_audio);
+        audio.set_mic_muted(eff_audio.mic_muted);
         assistant.set_night_quiet_mode(night_now && c.night_mode.quiet_wake_word);
         assistant.update_config(c.assistant);
-        assistant.set_mic_muted(c.audio.mic_muted);
-        assistant.set_mic_sensitivity(c.audio.mic_sensitivity);
+        assistant.set_mic_muted(eff_audio.mic_muted);
+        assistant.set_mic_sensitivity(eff_audio.mic_sensitivity);
         wyoming.update_config(c.wyoming);
         mdns.update_hostname(c.device_hostname);
         adb_mgr.update_config(c.network, c.device_hostname);
@@ -2398,7 +2452,9 @@ int main(int argc, char** argv) {
             boot_cfg = cfg;
         }
         apply_hw_config(boot_cfg, inputs.headphone_plugged());
-        if (hardware_eq.supported() && !boot_cfg.audio.hardware_eq_profile.empty() &&
+        if (hardware_eq.supported() &&
+            !(effective_night_mode(boot_cfg) && boot_cfg.night_mode.dim_leds) &&
+            !boot_cfg.audio.hardware_eq_profile.empty() &&
             boot_cfg.audio.hardware_eq_profile != "original") {
             std::lock_guard<std::mutex> vol_lk(vol_apply_mu);
             std::string hw_err;
@@ -5109,7 +5165,11 @@ int main(int argc, char** argv) {
                     size_t dot = entity.find('.');
                     if (dot != std::string::npos) domain = entity.substr(0, dot);
                 }
-                if (domain.empty() || service.empty() || (!ha_domain_allowed(domain) && domain != "homeassistant")) {
+                auto extra_call_domain = [](const std::string& d) {
+                    return d == "homeassistant" || d == "select" || d == "number" ||
+                           d == "button" || d == "dreame_vacuum";
+                };
+                if (domain.empty() || service.empty() || (!ha_domain_allowed(domain) && !extra_call_domain(domain))) {
                     res["ok"] = Value::make_bool(false);
                     res["error"] = Value::make_str("invalid domain or service for Home Assistant");
                     return res;
@@ -5324,6 +5384,14 @@ int main(int argc, char** argv) {
                 set_music_duck(st == "streaming" || st == "thinking" || st == "tts");
             }
         });
+    if (start_cfg.wyoming.enabled) {
+        std::string wp = std::to_string(start_cfg.wyoming.port);
+        spawn_detached({
+            "/system/bin/sh", "-c",
+            "iptables -C INPUT -p tcp --dport " + wp + " -j ACCEPT 2>/dev/null || "
+            "iptables -I INPUT 1 -p tcp --dport " + wp + " -j ACCEPT 2>/dev/null || true"
+        });
+    }
 
     audio.set_spectrum_needed_cb([&]() {
         return leds.needs_spectrum();
@@ -5982,6 +6050,20 @@ int main(int argc, char** argv) {
                     mode = v.get("mode")->as_int(-2);
                 }
                 leds.trigger_calibration(mode, 4500);
+                return HttpResponse::json("{\"ok\":true}");
+            }
+            if (req.method == "POST" && req.path == "/api/leds/notify") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
+                }
+                std::string icon = (v.get("icon") && v.get("icon")->is_str()) ? v.get("icon")->as_str() : "check";
+                if (icon.empty() || icon.size() > 32) icon = "check";
+                int r = v.get("r") ? std::clamp(v.get("r")->as_int(0), 0, 255) : 0;
+                int g = v.get("g") ? std::clamp(v.get("g")->as_int(212), 0, 255) : 212;
+                int b = v.get("b") ? std::clamp(v.get("b")->as_int(255), 0, 255) : 255;
+                int dur = v.get("durationMs") ? std::clamp(v.get("durationMs")->as_int(5000), 1000, 15000) : 5000;
+                leds.trigger_task_icon(icon, r, g, b, dur);
                 return HttpResponse::json("{\"ok\":true}");
             }
             if (req.method == "POST" && req.path == "/api/bluetooth/toggle") {
@@ -7501,11 +7583,15 @@ int main(int argc, char** argv) {
             }
             if ((req.method == "GET" && req.path == "/api/ha/states") ||
                 (req.method == "POST" && req.path == "/api/ha/service")) {
-                static const char* kHaDomains[] = {"light", "switch", "fan", "cover", "climate", "vacuum",
-                                                   "media_player", "scene", "script", "sensor", "binary_sensor"};
+                static const char* kHaDomains[] = {"light", "switch", "fan", "cover", "climate", "water_heater", "vacuum",
+                                                   "media_player", "scene", "script", "sensor", "binary_sensor",
+                                                   "select", "number", "button", "dreame_vacuum"};
                 auto ha_domain_ok = [](const std::string& d) {
                     for (const char* x : kHaDomains) if (d == x) return true;
                     return false;
+                };
+                auto ha_web_extra = [](const std::string& d) {
+                    return d == "select" || d == "number" || d == "button" || d == "dreame_vacuum";
                 };
                 auto err_json = [](const std::string& code, const std::string& detail, int http_code) {
                     json::Value e = json::Value::make_obj();
@@ -7589,6 +7675,7 @@ int main(int argc, char** argv) {
                     return err_json("bad_response", hres.truncated ? "response too large" : "", 502);
                 }
                 json::Value ents = json::Value::make_arr();
+                json::Value cache_ents = json::Value::make_arr();
                 for (const auto& st : states.arr_val) {
                     const auto* eid = st.get("entity_id");
                     if (!eid || !eid->is_str()) continue;
@@ -7603,7 +7690,20 @@ int main(int argc, char** argv) {
                         return (x && x->is_str()) ? x->as_str() : std::string();
                     };
                     std::string dc = attr_str("device_class");
-                    if (domain == "sensor" && dc != "temperature" && dc != "humidity") continue;
+                    std::string unit = attr_str("unit_of_measurement");
+                    bool is_climate_sensor = (dc == "temperature" || dc == "humidity" ||
+                                              dc == "pressure" || dc == "atmospheric_pressure" ||
+                                              unit == "мм рт. ст.");
+                    bool is_device_meta_sensor = (domain == "sensor" && !is_climate_sensor &&
+                        (dc == "battery" ||
+                         id == "sensor.daniusha_battery_level" ||
+                         id == "sensor.daniusha_current_room" ||
+                         id == "sensor.daniusha_cleaned_area" ||
+                         id == "sensor.daniusha_cleaning_time" ||
+                         id == "sensor.daniusha_error" ||
+                         id == "sensor.daniusha_state" ||
+                         id == "sensor.daniusha_charging_status"));
+                    if (domain == "sensor" && !is_climate_sensor && !is_device_meta_sensor) continue;
                     if (domain == "binary_sensor" && dc != "door" && dc != "window" && dc != "motion") continue;
                     json::Value e = json::Value::make_obj();
                     e["entity_id"] = json::Value::make_str(id);
@@ -7613,20 +7713,173 @@ int main(int argc, char** argv) {
                     e["state"] = json::Value::make_str(st.get("state") ? st.get("state")->as_str() : "");
                     std::string area = attr_str("area");
                     e["area"] = json::Value::make_str(area.empty() ? attr_str("area_id") : area);
-                    if (const auto* b = attrs->get("brightness"); domain == "light" && b && b->is_num()) {
-                        e["brightness_pct"] = json::Value::make_int(std::lround(b->as_double(0.0) / 255.0 * 100.0));
+                    if (is_device_meta_sensor) e["meta_only"] = json::Value::make_bool(true);
+                    if (domain == "light") {
+                        if (const auto* b = attrs->get("brightness"); b && b->is_num()) {
+                            e["brightness_pct"] = json::Value::make_int(std::lround(b->as_double(0.0) / 255.0 * 100.0));
+                        }
+                        if (const auto* ct = attrs->get("color_temp_kelvin"); ct && ct->is_num()) {
+                            e["color_temp_kelvin"] = json::Value::make_int(ct->as_int(4000));
+                        }
+                        if (const auto* rgb = attrs->get("rgb_color"); rgb && rgb->is_arr()) e["rgb_color"] = *rgb;
+                        if (const auto* scm = attrs->get("supported_color_modes"); scm && scm->is_arr()) e["supported_color_modes"] = *scm;
                     }
-                    std::string unit = attr_str("unit_of_measurement");
+                    if (domain == "water_heater" || domain == "climate") {
+                        if (const auto* ct = attrs->get("current_temperature"); ct && ct->is_num()) {
+                            e["current_temperature"] = json::Value::make_int(std::lround(ct->as_double(0.0)));
+                        }
+                        if (const auto* tt = attrs->get("temperature"); tt && tt->is_num()) {
+                            e["temperature"] = json::Value::make_int(std::lround(tt->as_double(0.0)));
+                        }
+                        if (const auto* mn = attrs->get("min_temp"); mn && mn->is_num()) {
+                            e["min_temp"] = json::Value::make_int(std::lround(mn->as_double(40.0)));
+                        }
+                        if (const auto* mx = attrs->get("max_temp"); mx && mx->is_num()) {
+                            e["max_temp"] = json::Value::make_int(std::lround(mx->as_double(100.0)));
+                        }
+                        std::string om = attr_str("operation_mode");
+                        if (!om.empty()) e["operation_mode"] = json::Value::make_str(om);
+                        if (const auto* ol = attrs->get("operation_list"); ol && ol->is_arr()) e["operation_list"] = *ol;
+                        if (const auto* hm = attrs->get("hvac_modes"); hm && hm->is_arr()) e["hvac_modes"] = *hm;
+                        std::string fm = attr_str("fan_mode");
+                        if (!fm.empty()) e["fan_mode"] = json::Value::make_str(fm);
+                        if (const auto* fms = attrs->get("fan_modes"); fms && fms->is_arr()) e["fan_modes"] = *fms;
+                        std::string sm = attr_str("swing_mode");
+                        if (!sm.empty()) e["swing_mode"] = json::Value::make_str(sm);
+                        if (const auto* sms = attrs->get("swing_modes"); sms && sms->is_arr()) e["swing_modes"] = *sms;
+                    }
+                    if (domain == "select") {
+                        if (const auto* opts = attrs->get("options"); opts && opts->is_arr()) e["options"] = *opts;
+                    }
+                    if (domain == "number") {
+                        if (const auto* mn = attrs->get("min"); mn && mn->is_num()) e["min"] = json::Value::make_num(mn->as_double(0.0));
+                        if (const auto* mx = attrs->get("max"); mx && mx->is_num()) e["max"] = json::Value::make_num(mx->as_double(100.0));
+                        if (const auto* sp = attrs->get("step"); sp && sp->is_num()) e["step"] = json::Value::make_num(sp->as_double(1.0));
+                    }
+                    if (domain == "vacuum") {
+                        std::string fs = attr_str("fan_speed");
+                        if (!fs.empty()) e["fan_speed"] = json::Value::make_str(fs);
+                        if (const auto* fsl = attrs->get("fan_speed_list"); fsl && fsl->is_arr()) e["fan_speed_list"] = *fsl;
+                        if (const auto* bat = attrs->get("battery_level"); bat && bat->is_num()) e["battery_level"] = json::Value::make_int(bat->as_int(0));
+                        std::string vst = attr_str("status");
+                        if (!vst.empty()) e["status"] = json::Value::make_str(vst);
+                        if (const auto* rms = attrs->get("rooms"); rms && rms->is_obj()) {
+                            json::Value flat_rooms = json::Value::make_arr();
+                            for (const auto& kv : rms->obj_val) {
+                                if (!kv.second.is_arr()) continue;
+                                for (const auto& rm : kv.second.arr_val) {
+                                    if (!rm.is_obj()) continue;
+                                    const auto* rid = rm.get("id");
+                                    const auto* rnm = rm.get("name");
+                                    if (rid && rid->is_num() && rnm && rnm->is_str()) {
+                                        json::Value ro = json::Value::make_obj();
+                                        ro["id"] = json::Value::make_int(rid->as_int());
+                                        ro["name"] = json::Value::make_str(rnm->as_str());
+                                        flat_rooms.push(std::move(ro));
+                                    }
+                                }
+                                break;
+                            }
+                            if (!flat_rooms.arr_val.empty()) e["rooms"] = std::move(flat_rooms);
+                        }
+                    }
                     if (!unit.empty()) e["unit"] = json::Value::make_str(unit);
                     e["device_class"] = json::Value::make_str(dc);
+                    std::string desc = attr_str("description");
+                    if (!desc.empty() && is_device_meta_sensor) e["description"] = json::Value::make_str(desc);
+                    if (!ha_web_extra(domain) && !is_device_meta_sensor) {
+                        cache_ents.push(e);
+                    }
                     ents.push(std::move(e));
                 }
                 {
                     std::lock_guard<std::mutex> lk(ha_cache_mu);
-                    ha_entities_cache = ents;
+                    ha_entities_cache = std::move(cache_ents);
                     ha_cache_tp = std::chrono::steady_clock::now();
                 }
                 out["entities"] = std::move(ents);
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "GET" && req.path == "/api/ha/history") {
+                std::string ids = url_decode_str(get_query_param(req.query, "entity_id"));
+                bool valid_ids = !ids.empty() && ids.size() <= 256;
+                for (char ch : ids) {
+                    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                                    ch == '_' || ch == '.' || ch == ',';
+                    if (!ok) { valid_ids = false; break; }
+                }
+                if (!valid_ids) return HttpResponse::json("{\"ok\":false,\"error\":\"invalid entity_id\"}", 400);
+
+                HomeAssistantConfig ha;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    ha = cfg.home_assistant;
+                }
+                if (ha.url.empty() || ha.token.empty()) return HttpResponse::json("{\"ok\":false,\"error\":\"not_configured\"}", 200);
+                if (ha.url.rfind("http://", 0) != 0 && ha.url.rfind("https://", 0) != 0) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"bad_url\"}", 200);
+                }
+
+                time_t start_ts = std::time(nullptr) - 86400;
+                struct tm gmt {};
+                gmtime_r(&start_ts, &gmt);
+                char iso[32];
+                strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &gmt);
+
+                HttpClientRequest hreq;
+                hreq.method = "GET";
+                hreq.timeout_ms = 5000;
+                hreq.max_redirects = 0;
+                hreq.max_body_bytes = 4 * 1024 * 1024;
+                hreq.headers["Authorization"] = "Bearer " + ha.token;
+                hreq.headers["Accept"] = "application/json";
+                hreq.url = ha.url + "/api/history/period/" + iso + "?filter_entity_id=" + ids + "&minimal_response&no_attributes";
+
+                HttpClientResponse hres = http_perform(hreq);
+                if (!hres.ok || hres.status_code < 200 || hres.status_code >= 300) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"history_unavailable\"}", 502);
+                }
+                json::Value arr;
+                if (!json::Parser::parse(hres.body, arr) || !arr.is_arr()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"bad_response\"}", 502);
+                }
+                json::Value series = json::Value::make_obj();
+                for (const auto& group : arr.arr_val) {
+                    if (!group.is_arr() || group.arr_val.empty()) continue;
+                    std::string eid;
+                    std::vector<double> vals;
+                    vals.reserve(group.arr_val.size());
+                    for (const auto& pt : group.arr_val) {
+                        if (!pt.is_obj()) continue;
+                        if (eid.empty()) {
+                            const auto* ep = pt.get("entity_id");
+                            if (ep && ep->is_str()) eid = ep->as_str();
+                        }
+                        const auto* sp = pt.get("state");
+                        if (!sp || !sp->is_str()) continue;
+                        const std::string& ss = sp->as_str();
+                        char* endp = nullptr;
+                        double v = std::strtod(ss.c_str(), &endp);
+                        if (endp != ss.c_str() && *endp == '\0' && std::isfinite(v)) {
+                            vals.push_back(v);
+                        }
+                    }
+                    if (eid.empty() || vals.empty()) continue;
+                    json::Value pts = json::Value::make_arr();
+                    constexpr size_t kMaxPts = 24;
+                    if (vals.size() <= kMaxPts) {
+                        for (double v : vals) pts.push(json::Value::make_num(v));
+                    } else {
+                        for (size_t i = 0; i < kMaxPts; ++i) {
+                            size_t idx = (i * (vals.size() - 1)) / (kMaxPts - 1);
+                            pts.push(json::Value::make_num(vals[idx]));
+                        }
+                    }
+                    series[eid] = std::move(pts);
+                }
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["series"] = std::move(series);
                 return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/apps/cache") {

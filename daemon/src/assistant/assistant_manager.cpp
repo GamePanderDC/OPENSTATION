@@ -1434,7 +1434,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         Value p = Value::make_obj();
         p["action"] = make_enum_prop("Home Assistant action", {"list", "turn_on", "turn_off", "toggle", "call_service"});
         p["entity_id"] = make_prop("STRING", "Target entity_id like light.living_room or switch.kettle");
-        p["domain"] = make_prop("STRING", "Optional HA service domain (light, switch, climate, cover, fan, media_player, scene, script, vacuum)");
+        p["domain"] = make_prop("STRING", "Optional HA service domain (light, switch, water_heater, climate, cover, fan, media_player, scene, script, vacuum)");
         p["service"] = make_prop("STRING", "Optional HA service name when action='call_service' (e.g. set_temperature, open_cover)");
         p["query"] = make_prop("STRING", "Optional Russian/English room or device name to search entities when action='list'");
         p["data_json"] = make_prop("STRING", "Optional JSON object string with service parameters e.g. {\"brightness_pct\":50,\"temperature\":22}");

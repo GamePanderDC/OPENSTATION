@@ -227,6 +227,11 @@
       if ($("astQuietWhisper")) ast.quietWhisperReply = $("astQuietWhisper").checked;
       if ($("astSearch")) ast.googleSearch = $("astSearch").checked;
       if ($("astAgentMode")) ast.agentMode = $("astAgentMode").checked;
+      const wgActive = document.querySelector("#astWakeGuard .seg.active")?.dataset.guard;
+      if (wgActive && WAKE_GUARD_PRESETS[wgActive]) {
+        ast.kwsThreshold = WAKE_GUARD_PRESETS[wgActive].threshold;
+        ast.kwsScore = WAKE_GUARD_PRESETS[wgActive].score;
+      }
       ast.memoryNotes = currentMemoryNotes;
       payload.assistant = ast;
     }
@@ -849,6 +854,13 @@
       $("nightModeBadge").textContent = nmAct ? "Активен" : (nmEn ? "По расписанию" : "Выкл");
       $("nightModeBadge").className = "badge " + (nmAct ? "ok" : (nmEn ? "warn" : ""));
     }
+    if ($("btnQuickNight")) {
+      const nmAct = !!d.nightModeActive;
+      const nmEn = !!cfg.nightMode?.enabled;
+      const nb = $("btnQuickNight");
+      nb.textContent = nmAct ? "🌙 Ночь: ВКЛ" : (nmEn ? "🌙 Ночь: Авто" : "🌙 Ночь: Выкл");
+      nb.className = "btn btn-sm hide-mobile" + (nmAct ? " btn-accent active" : (nmEn ? " btn-accent" : ""));
+    }
     if ($("tzCurrentHint")) {
       const effTz = cfg.location?.timezone || cfg.location?.resolvedTimezone || "";
       if (effTz) $("tzCurrentHint").textContent = `Часовой пояс: ${effTz}`;
@@ -1008,6 +1020,7 @@
         if ($("astEchoGuard")) $("astEchoGuard").checked = cfg.assistant.echoGuard !== false;
         if ($("astQuietWhisper")) $("astQuietWhisper").checked = cfg.assistant.quietWhisperReply === true;
         if ($("astAgentMode")) $("astAgentMode").checked = cfg.assistant.agentMode !== false;
+        syncWakeGuardUI(cfg.assistant.kwsThreshold, cfg.assistant.kwsScore);
         if ($("astFollowUp")) $("astFollowUp").value = cfg.assistant.followUpSec ?? 4;
         if ($("astMaxSess")) $("astMaxSess").value = cfg.assistant.maxSessionSec ?? 120;
         if (Array.isArray(cfg.assistant.memoryNotes)) {
@@ -1347,6 +1360,41 @@
     });
   }
 
+  const WAKE_GUARD_PRESETS = {
+    soft: { threshold: 0.28, score: 1.20, label: "порог 0.28 · буст 1.20" },
+    balanced: { threshold: 0.48, score: 0.95, label: "порог 0.48 · буст 0.95" },
+    strict: { threshold: 0.62, score: 0.85, label: "порог 0.62 · буст 0.85" }
+  };
+
+  function syncWakeGuardUI(thr, score) {
+    const t = Number.isFinite(Number(thr)) ? Number(thr) : 0.48;
+    const s = Number.isFinite(Number(score)) ? Number(score) : 0.95;
+    let key = "balanced";
+    if (t <= 0.35) key = "soft";
+    else if (t >= 0.56) key = "strict";
+    document.querySelectorAll("#astWakeGuard .seg").forEach((b) => {
+      b.classList.toggle("active", b.dataset.guard === key);
+    });
+    if ($("lblWakeGuard")) {
+      $("lblWakeGuard").textContent = `(порог ${t.toFixed(2)}, буст ${s.toFixed(2)})`;
+    }
+  }
+
+  function initWakeGuardControls() {
+    const group = $("astWakeGuard");
+    if (!group) return;
+    group.querySelectorAll(".seg").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.guard;
+        if (!WAKE_GUARD_PRESETS[key]) return;
+        group.querySelectorAll(".seg").forEach((b) => b.classList.toggle("active", b === btn));
+        const p = WAKE_GUARD_PRESETS[key];
+        if ($("lblWakeGuard")) $("lblWakeGuard").textContent = `(${p.label})`;
+        scheduleConfigPush();
+      });
+    });
+  }
+
   function initAliceMemoryAndLocation() {
     if ($("btnAddMemoryNote")) {
       $("btnAddMemoryNote").addEventListener("click", () => {
@@ -1416,6 +1464,7 @@
         scheduleConfigPush();
       });
     }
+    initWakeGuardControls();
   }
 
   [
@@ -1453,6 +1502,47 @@
     });
   }
   if ($("btnSaveSmartHome")) $("btnSaveSmartHome").addEventListener("click", () => pushConfig(true));
+  if ($("btnExportConfig")) {
+    $("btnExportConfig").addEventListener("click", () => {
+      try {
+        const cfgCopy = JSON.parse(JSON.stringify(state?.config || {}));
+        if (cfgCopy.assistant) delete cfgCopy.assistant.geminiApiKey;
+        if (cfgCopy.mqtt) delete cfgCopy.mqtt.password;
+        if (cfgCopy.homeAssistant) delete cfgCopy.homeAssistant.token;
+        if (cfgCopy.security) delete cfgCopy.security.accessPin;
+        const blob = new Blob([JSON.stringify(cfgCopy, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `openstation-config-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast("Конфиг экспортирован (без секретных ключей)");
+      } catch (e) {
+        showToast("Ошибка экспорта: " + e.message, true);
+      }
+    });
+  }
+  if ($("btnImportConfig") && $("configImportFile")) {
+    $("btnImportConfig").addEventListener("click", () => $("configImportFile").click());
+    $("configImportFile").addEventListener("change", async (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      ev.target.value = "";
+      if (!f) return;
+      try {
+        const txt = await f.text();
+        const parsed = JSON.parse(txt);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Неверный JSON");
+        const next = await api("/api/config", "POST", parsed);
+        applyTelemetry(next, true);
+        showToast("Настройки успешно восстановлены из файла");
+      } catch (e) {
+        showToast("Ошибка импорта: " + e.message, true);
+      }
+    });
+  }
 
   if ($("btnToggleKeyVis")) {
     $("btnToggleKeyVis").addEventListener("click", () => {
@@ -1579,6 +1669,31 @@
         } catch (e) {
           showToast("Ошибка: " + e.message, true);
         }
+      }
+    });
+  }
+
+  if ($("btnQuickNight")) {
+    $("btnQuickNight").addEventListener("click", async () => {
+      try {
+        const curNm = (state && state.config && state.config.nightMode) ? state.config.nightMode : {};
+        const nextEn = !curNm.enabled;
+        const next = await api("/api/config", "POST", {
+          nightMode: {
+            enabled: nextEn,
+            startHour: curNm.startHour ?? 23,
+            endHour: curNm.endHour ?? 7,
+            assistantVolumeCap: curNm.assistantVolumeCap ?? 35,
+            dimLeds: curNm.dimLeds !== false,
+            quietWakeWord: curNm.quietWakeWord !== false
+          }
+        });
+        applyTelemetry(next, true);
+        const sH = String(curNm.startHour ?? 23).padStart(2, "0") + ":00";
+        const eH = String(curNm.endHour ?? 7).padStart(2, "0") + ":00";
+        showToast(nextEn ? `Ночной режим включён (${sH}–${eH})` : "Ночной режим отключён");
+      } catch (e) {
+        showToast("Ошибка ночного режима: " + e.message, true);
       }
     });
   }
@@ -3402,17 +3517,81 @@
   // ===================== Умный дом (Home Assistant) =====================
   const HA_ICONS = {
     light: "M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.8.7 1 1.5 1 2.5h6c0-1 .2-1.8 1-2.5A6 6 0 0 0 12 3z",
-    switch: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9v3M14.5 9v3M10 15.5h4",
+    switch: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5",
     fan: "M12 12m-2 0a2 2 0 1 0 4 0 2 2 0 1 0-4 0M12 10c0-4 1-7 4-7s2 5-2 7M14 12c4 0 7 1 7 4s-5 2-7-2M12 14c0 4-1 7-4 7s-2-5 2-7M10 12c-4 0-7-1-7-4s5-2 7 2",
     cover: "M4 4h16M5 4v16M19 4v16M9 4v9M15 4v9",
     climate: "M3 7h18v8H3zM7 19l1-2M12 19v-2M17 19l-1-2",
-    vacuum: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z",
-    media_player: "M3 5h18v12H3zM8 21h8"
+    water_heater: "M6 8h10l1 12H5L6 8zM16 10h2a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-2M8 5h6",
+    vacuum: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z",
+    media_player: "M3 5h18v12H3zM8 21h8",
+    kettle: "M6 8h10l1 12H5L6 8zM16 10h2a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-2M8 5h6",
+    cooker: "M4 11h16v6a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4v-6zM6 8h12M10 5h4",
+    lock: "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4",
+    led: "M12 2v2M4.93 4.93l1.41 1.41M2 12h2M19.07 4.93l-1.41 1.41M20 12h2M9 18h6M10 21h4M12 7a4 4 0 0 0-2 7.46V16h4v-1.54A4 4 0 0 0 12 7z",
+    bridge: "M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01",
+    temperature: "M14 14.76V3.5a2 2 0 0 0-4 0v11.26a4 4 0 1 0 4 0z",
+    humidity: "M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z",
+    pressure: "M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 12l4-4M12 12h.01",
+    alert: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01",
+    sceneOn: "M12 3v2M12 19v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M3 12h2M19 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z",
+    sceneOff: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z",
+    play: "M6 4l14 8-14 8V4z"
   };
   const HA_ON = ["on", "open", "opening", "heat", "cool", "heat_cool", "auto", "dry", "fan_only", "cleaning", "playing"];
+  const HA_CATS = [
+    { id: "main", label: "Главное" },
+    { id: "light", label: "Свет" },
+    { id: "climate", label: "Климат" },
+    { id: "appliance", label: "Техника" },
+    { id: "all", label: "Все" }
+  ];
   let haEntities = [];
   let haRoom = "";
+  let haCat = "main";
+  let haSearch = "";
+  let haOnlyOn = false;
+  let haHideUnavail = true;
   let haLoading = false;
+  let haTimer = null;
+  let haFavs = new Set();
+  let haModalId = null;
+  let haModalRoomsSel = new Set();
+  let haHistory = {};
+  let haHistoryTs = 0;
+  try {
+    haCat = localStorage.getItem("os_ha_cat") || "main";
+    if (!HA_CATS.some((c) => c.id === haCat)) haCat = "main";
+    haOnlyOn = localStorage.getItem("os_ha_only_on") === "1";
+    haHideUnavail = localStorage.getItem("os_ha_hide_unavail") !== "0";
+    const savedFavs = JSON.parse(localStorage.getItem("os_ha_favs") || "[]");
+    if (Array.isArray(savedFavs)) haFavs = new Set(savedFavs);
+  } catch {}
+
+  function saveHaPrefs() {
+    try {
+      localStorage.setItem("os_ha_cat", haCat);
+      localStorage.setItem("os_ha_only_on", haOnlyOn ? "1" : "0");
+      localStorage.setItem("os_ha_hide_unavail", haHideUnavail ? "1" : "0");
+      localStorage.setItem("os_ha_favs", JSON.stringify([...haFavs]));
+    } catch {}
+  }
+
+  function makeSvg(pathData, size = 22) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p.setAttribute("d", pathData);
+    svg.appendChild(p);
+    return svg;
+  }
 
   function haSetup(show, reason) {
     if ($("haSetupCard")) $("haSetupCard").hidden = !show;
@@ -3422,42 +3601,156 @@
     if (show && reason && reason !== "not_configured") showToast("Home Assistant: " + reason, true);
   }
 
-  async function loadHome() {
+  async function loadHome(silent = false) {
     if (haLoading) return;
     haLoading = true;
+    const btn = $("btnHaRefresh");
+    if (btn && !silent) btn.classList.add("spinning");
     try {
       const r = await api("/api/ha/states");
-      if (r.ok === false) { haSetup(true, r.error); return; }
+      if (r.ok === false) {
+        if ($("haStatus")) {
+          $("haStatus").textContent = "Home Assistant · нет связи";
+          $("haStatus").classList.add("off");
+        }
+        haSetup(true, r.error);
+        return;
+      }
       haEntities = Array.isArray(r) ? r : (r.entities || r.states || []);
       haSetup(false);
       if ($("haStatus")) {
-        $("haStatus").textContent = `Home Assistant · ${haEntities.length} объектов`;
+        const uiCount = haEntities.filter((e) => !e.meta_only && !["select", "number", "button"].includes(e.domain)).length;
+        $("haStatus").textContent = `Home Assistant · ${uiCount} объектов`;
         $("haStatus").classList.remove("off");
       }
       renderHome();
+      loadHaHistory(false);
+      if (haModalId) renderHaDeviceModal();
     } catch (e) {
-      haSetup(true, e.message);
+      if ($("haStatus")) {
+        $("haStatus").textContent = "Home Assistant · ошибка";
+        $("haStatus").classList.add("off");
+      }
+      if (!silent) haSetup(true, e.message);
     } finally {
       haLoading = false;
+      if (btn) btn.classList.remove("spinning");
     }
+  }
+
+  async function loadHaHistory(force = false) {
+    const now = Date.now();
+    if (!force && now - haHistoryTs < 180000) return;
+    const ids = haEntities
+      .filter((e) => e.domain === "sensor" && !e.meta_only && /^-?\d+(\.\d+)?$/.test(String(e.state)))
+      .map((e) => e.entity_id)
+      .slice(0, 6);
+    if (!ids.length) return;
+    haHistoryTs = now;
+    try {
+      const r = await api("/api/ha/history?entity_id=" + encodeURIComponent(ids.join(",")));
+      if (r && r.ok && r.series && typeof r.series === "object") {
+        haHistory = r.series;
+        renderHome();
+      }
+    } catch {}
+  }
+
+  function makeHaSparkline(vals, strokeColor) {
+    if (!Array.isArray(vals) || vals.length < 2) return null;
+    const mn = Math.min(...vals);
+    const mx = Math.max(...vals);
+    const span = mx - mn || 1;
+    const w = 140, h = 22, pad = 2;
+    const pts = vals.map((v, i) => {
+      const x = ((i / (vals.length - 1)) * (w - pad * 2) + pad).toFixed(1);
+      const y = (h - pad - ((v - mn) / span) * (h - pad * 2)).toFixed(1);
+      return `${x},${y}`;
+    });
+    const wrap = document.createElement("div");
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    svg.setAttribute("class", "s-spark");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    line.setAttribute("fill", "none");
+    line.setAttribute("stroke", strokeColor);
+    line.setAttribute("stroke-width", "1.7");
+    line.setAttribute("stroke-linecap", "round");
+    line.setAttribute("stroke-linejoin", "round");
+    line.setAttribute("points", pts.join(" "));
+    svg.appendChild(line);
+    const meta = document.createElement("div");
+    meta.className = "s-spark-meta";
+    const fmt = (x) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
+    meta.innerHTML = `<span>24ч min ${fmt(mn)}</span><span>max ${fmt(mx)}</span>`;
+    wrap.append(svg, meta);
+    return wrap;
+  }
+
+  function haEntityMeta(e) {
+    const id = (e.entity_id || "").toLowerCase();
+    const nm = (e.name || id).toLowerCase();
+    const d = e.domain;
+    const secondaryRe = /(permit_join|led_indicator|vykliuchatel_[12]|blokirov|child_lock|bez_zvuka|podderzhanie_tepla|resume_cleaning|carpet_boost|obstacle|customized_cleaning|dnd\b|multi_floor|self_clean|auto_water|auto_drying|auto_add|auto_mount|voice_assistant|cleaning_sequence|ai_|fuzzy_|pet_|fill_light|collision|floor_direction|intensive_carpet|off_peak|human_follow|max_suction|hot_washing|streaming_voice|clean_carpets|camera_light|podsvetka)/;
+    const isSecSwitch = d === "switch" && (secondaryRe.test(id) || secondaryRe.test(nm));
+
+    let cat = "appliance";
+    if (d === "light" || (d === "switch" && /(svet|osveshchen|lamp|podsvetka)/.test(id + " " + nm) && !isSecSwitch)) cat = "light";
+    else if (d === "climate" || d === "fan" || d === "sensor" || d === "binary_sensor") cat = "climate";
+    else if (d === "media_player" || d === "vacuum" || d === "cover" || d === "water_heater") cat = "appliance";
+
+    let icon = HA_ICONS[d] || HA_ICONS.switch;
+    if (cat === "light") icon = /podsvetka|led/.test(id + nm) ? HA_ICONS.led : HA_ICONS.light;
+    else if (d === "water_heater" || /chainik|kettle/.test(id + nm)) icon = HA_ICONS.kettle;
+    else if (/multivark|cooker/.test(id + nm)) icon = HA_ICONS.cooker;
+    else if (/blokirov|lock/.test(id + nm)) icon = HA_ICONS.lock;
+    else if (/permit_join|bridge/.test(id + nm)) icon = HA_ICONS.bridge;
+    else if (/podsvetka|led/.test(id + nm)) icon = HA_ICONS.led;
+
+    let displayName = e.name || e.entity_id;
+    let subtitle = e.area || "";
+    if (/^выключатель\s+(свет|освещение)$/i.test(displayName)) {
+      subtitle = subtitle || "Выключатель";
+      displayName = displayName.replace(/^выключатель\s+/i, "");
+    } else if (/^данюша\s+данюша$/i.test(displayName)) {
+      displayName = "Пылесос Данюша";
+    } else if (/^данюша\s+/i.test(displayName) && isSecSwitch) {
+      subtitle = subtitle || "Пылесос Данюша";
+      displayName = displayName.replace(/^данюша\s+/i, "");
+    }
+    if ((d === "water_heater" || d === "climate") && e.current_temperature != null) {
+      subtitle = subtitle ? `${subtitle} · Сейчас ${e.current_temperature}°C` : `Сейчас ${e.current_temperature}°C`;
+    }
+    return { cat, isSecondary: isSecSwitch, icon, displayName, subtitle };
   }
 
   function haStateText(e) {
     const s = e.state;
     if (e.domain === "light" && s === "on") return e.brightness_pct != null ? `Вкл · ${e.brightness_pct}%` : "Вкл";
+    if (e.domain === "water_heater") {
+      if (s === "off") return e.temperature != null ? `Выкл · ${e.temperature}°C` : "Выкл";
+      return e.temperature != null ? `Нагрев · ${e.temperature}°C` : "Вкл";
+    }
     if (e.domain === "cover") return { open: "Открыто", closed: "Закрыто", opening: "Открывается", closing: "Закрывается" }[s] || s;
     if (e.domain === "vacuum") return { cleaning: "Убирает", docked: "На базе", returning: "Едет на базу", paused: "Пауза", idle: "Ждёт" }[s] || s;
-    if (e.domain === "climate") return s === "off" ? "Выкл" : s;
-    if (e.domain === "media_player") return { playing: "Играет", paused: "Пауза", off: "Выкл", idle: "Ждёт" }[s] || s;
-    if (s === "unavailable") return "Недоступно";
+    if (e.domain === "climate") return s === "off" ? "Выкл" : (e.temperature != null ? `${s} · ${e.temperature}°C` : s);
+    if (e.domain === "media_player") return { playing: "Играет", paused: "Пауза", off: "Выкл", idle: "Ждёт", unavailable: "Не в сети" }[s] || s;
+    if (s === "unavailable" || s === "unknown") return "Не в сети";
     return s === "on" ? "Вкл" : s === "off" ? "Выкл" : s;
   }
 
-  function haCall(domain, service, entity_id, tile) {
+  function haCall(domain, service, entity_id, tile, data) {
     if (tile) tile.classList.add("busy");
-    return api("/api/ha/service", "POST", { domain, service, entity_id })
-      .then(() => setTimeout(loadHome, 600))
-      .catch((err) => { showToast("Home Assistant: " + err.message, true); if (tile) tile.classList.remove("busy"); });
+    const payload = { domain, service, entity_id };
+    if (data && typeof data === "object") payload.data = data;
+    return api("/api/ha/service", "POST", payload)
+      .then(() => setTimeout(() => loadHome(true), 450))
+      .catch((err) => {
+        showToast("Home Assistant: " + err.message, true);
+        if (tile) tile.classList.remove("busy");
+      });
   }
 
   function haToggle(e, tile) {
@@ -3465,14 +3758,594 @@
     if (e.domain === "cover") return haCall("cover", on ? "close_cover" : "open_cover", e.entity_id, tile);
     if (e.domain === "vacuum") return haCall("vacuum", e.state === "cleaning" ? "return_to_base" : "start", e.entity_id, tile);
     if (e.domain === "climate") return haCall("climate", on ? "turn_off" : "turn_on", e.entity_id, tile);
+    if (e.domain === "water_heater") return haCall("water_heater", on ? "turn_off" : "turn_on", e.entity_id, tile);
     if (e.domain === "media_player") return haCall("media_player", "media_play_pause", e.entity_id, tile);
     return haCall(e.domain, "toggle", e.entity_id, tile);
+  }
+
+  function buildDeviceCard(e, meta, relatedCount = 0) {
+    const on = HA_ON.includes(e.state);
+    const unavail = e.state === "unavailable" || e.state === "unknown";
+    const hasDetails = relatedCount > 0 || ["water_heater", "climate", "vacuum", "light"].includes(e.domain);
+    const card = document.createElement("div");
+    card.className = "device " + e.domain + (on ? " on" : "") + (unavail ? " unavailable" : "");
+    card.setAttribute("role", "button");
+    card.setAttribute("tabindex", "0");
+    card.setAttribute("aria-pressed", on ? "true" : "false");
+
+    const top = document.createElement("div");
+    top.className = "d-top";
+    const icoWrap = document.createElement("span");
+    icoWrap.className = "d-ico-wrap";
+    icoWrap.appendChild(makeSvg(meta.icon, 21));
+
+    const right = document.createElement("div");
+    right.className = "d-top-right";
+    const pill = document.createElement("span");
+    pill.className = "d-pill";
+    pill.textContent = haStateText(e);
+    right.appendChild(pill);
+    if (hasDetails) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "d-more";
+      more.title = "Все настройки и режимы";
+      more.textContent = "⚙";
+      more.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        openHaDeviceModal(e.entity_id);
+      });
+      right.appendChild(more);
+    }
+    const pin = document.createElement("button");
+    pin.type = "button";
+    const isFav = haFavs.has(e.entity_id);
+    pin.className = "d-pin" + (isFav ? " active" : "");
+    pin.title = isFav ? "Убрать из избранного" : "В избранное";
+    pin.textContent = isFav ? "★" : "☆";
+    pin.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (haFavs.has(e.entity_id)) haFavs.delete(e.entity_id);
+      else haFavs.add(e.entity_id);
+      saveHaPrefs();
+      renderHome();
+    });
+    right.appendChild(pin);
+    top.append(icoWrap, right);
+
+    const body = document.createElement("div");
+    body.className = "d-meta";
+    const n = document.createElement("span");
+    n.className = "d-name";
+    n.textContent = meta.displayName;
+    body.appendChild(n);
+    if (meta.subtitle) {
+      const sub = document.createElement("span");
+      sub.className = "d-sub";
+      sub.textContent = meta.subtitle;
+      body.appendChild(sub);
+    }
+
+    card.append(top, body);
+
+    if (e.domain === "light" && on && e.brightness_pct != null) {
+      const slRow = document.createElement("div");
+      slRow.className = "d-slider-row";
+      const rng = document.createElement("input");
+      rng.type = "range";
+      rng.min = "5";
+      rng.max = "100";
+      rng.value = String(e.brightness_pct);
+      const val = document.createElement("span");
+      val.className = "d-slider-val";
+      val.textContent = `${e.brightness_pct}%`;
+      rng.addEventListener("click", (ev) => ev.stopPropagation());
+      rng.addEventListener("input", () => { val.textContent = `${rng.value}%`; });
+      rng.addEventListener("change", () => {
+        haCall("light", "turn_on", e.entity_id, card, { brightness_pct: parseInt(rng.value, 10) || 100 });
+      });
+      slRow.append(rng, val);
+      card.appendChild(slRow);
+    } else if (e.domain === "water_heater" && e.temperature != null) {
+      const slRow = document.createElement("div");
+      slRow.className = "d-slider-row";
+      const rng = document.createElement("input");
+      rng.type = "range";
+      rng.min = String(e.min_temp != null ? e.min_temp : 40);
+      rng.max = String(e.max_temp != null ? e.max_temp : 100);
+      rng.step = "5";
+      rng.value = String(e.temperature);
+      const val = document.createElement("span");
+      val.className = "d-slider-val";
+      val.textContent = `${e.temperature}°C`;
+      rng.addEventListener("click", (ev) => ev.stopPropagation());
+      rng.addEventListener("input", () => { val.textContent = `${rng.value}°C`; });
+      rng.addEventListener("change", () => {
+        haCall("water_heater", "set_temperature", e.entity_id, card, { temperature: parseInt(rng.value, 10) || 100 });
+      });
+      slRow.append(rng, val);
+      card.appendChild(slRow);
+
+      const pRow = document.createElement("div");
+      pRow.className = "d-preset-row";
+      [85, 100].forEach((t) => {
+        const pb = document.createElement("button");
+        pb.type = "button";
+        pb.className = "d-preset-btn" + (Number(e.temperature) === t ? " active" : "");
+        pb.textContent = `${t}°C`;
+        pb.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          haCall("water_heater", "set_temperature", e.entity_id, card, { temperature: t });
+        });
+        pRow.appendChild(pb);
+      });
+      const relKettle = haRelatedEntities(e).filter((x) => x.domain === "switch" && x.state !== "unavailable" && x.state !== "unknown");
+      [
+        ["podsvetka", "💡 Подсветка"],
+        ["podderzhanie_tepla", "♨ Подогрев"]
+      ].forEach(([sfx, lbl]) => {
+        const sw = relKettle.find((x) => x.entity_id.includes(sfx));
+        if (!sw) return;
+        const sb = document.createElement("button");
+        sb.type = "button";
+        sb.className = "d-preset-btn" + (sw.state === "on" ? " active" : "");
+        sb.textContent = lbl;
+        sb.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          haCall("switch", "toggle", sw.entity_id, card);
+        });
+        pRow.appendChild(sb);
+      });
+      card.appendChild(pRow);
+    } else if (e.domain === "climate" && e.temperature != null) {
+      const pRow = document.createElement("div");
+      pRow.className = "d-preset-row";
+      const mn = e.min_temp != null ? e.min_temp : 16;
+      const mx = e.max_temp != null ? e.max_temp : 30;
+      const curT = Math.round(Number(e.temperature));
+      const mkStep = (lbl, nextT) => {
+        const sb = document.createElement("button");
+        sb.type = "button";
+        sb.className = "d-temp-step";
+        sb.textContent = lbl;
+        sb.disabled = nextT < mn || nextT > mx;
+        sb.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          haCall("climate", "set_temperature", e.entity_id, card, { temperature: nextT });
+        });
+        return sb;
+      };
+      const tv = document.createElement("span");
+      tv.className = "d-temp-val";
+      tv.textContent = `${curT}°C`;
+      pRow.append(mkStep("−", curT - 1), tv, mkStep("+", curT + 1));
+      card.appendChild(pRow);
+    }
+
+    if (!unavail) {
+      card.addEventListener("click", () => haToggle(e, card));
+      card.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); haToggle(e, card); }
+      });
+    } else if (hasDetails) {
+      card.addEventListener("click", () => openHaDeviceModal(e.entity_id));
+      card.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openHaDeviceModal(e.entity_id); }
+      });
+    }
+    return card;
+  }
+
+  function haDevicePrefix(e) {
+    const id = e.entity_id || "";
+    const obj = id.includes(".") ? id.split(".")[1] : id;
+    if (obj === "svet" || obj === "osveshchenie" || obj.startsWith("vykliuchatel")) return "vykliuchatel";
+    if (obj.includes("daniusha")) return "daniusha";
+    return obj;
+  }
+
+  function haRelatedEntities(mainEnt) {
+    const pref = haDevicePrefix(mainEnt);
+    return haEntities.filter((x) => {
+      if (x.entity_id === mainEnt.entity_id) return false;
+      const obj = (x.entity_id.split(".")[1] || "");
+      if (pref === "vykliuchatel") return obj.startsWith("vykliuchatel_");
+      if (pref === "daniusha") return obj.startsWith("daniusha_") || obj.startsWith("gostinaia_daniusha_");
+      return obj.startsWith(pref + "_");
+    });
+  }
+
+  function haTranslateVal(v) {
+    const map = {
+      one: "1 · Один", two: "2 · Два", three: "3 · Три", four: "4 · Четыре",
+      white_tea: "Белый чай", green_tea: "Зелёный чай", red_tea: "Красный чай",
+      herbal_tea: "Травяной чай", flower_tea: "Цветочный чай", puerh_tea: "Чай пуэр",
+      oolong_tea: "Чай улун", black_tea: "Чёрный чай",
+      baking: "Выпечка", frying: "Жарка", cereals: "Крупы", milk_porridge: "Молочная каша",
+      multicooker: "Мультиповар", steam: "Пар", pilaf: "Плов", soup: "Суп", stewing: "Тушение", aspic: "Холодец",
+      sweeping: "Сухая уборка", mopping: "Влажная", sweeping_and_mopping: "Сухая и влажная",
+      mixed_cleaning: "Сухая и влажная", dry_cleaning: "Только сухая", wet_cleaning: "Только влажная",
+      mopping_after_sweeping: "Мытьё после сухой",
+      remove_mop: "Снять швабру", vacuum_and_mop: "Пылесос + швабра", avoidance: "Объезд",
+      "1h": "1 ч", "2h": "2 ч", "3h": "3 ч", "4h": "4 ч",
+      charging_completed: "Заряжен", clean_mop_pad: "Очистите поддон швабры",
+      silent: "Бесшумный", quiet: "Тихий", standard: "Стандарт",
+      low: "Низкая", medium: "Средняя", high: "Высокая",
+      strong: "Сильный", turbo: "Турбо", auto: "Авто", cool: "Охлаждение",
+      heat: "Обогрев", dry: "Осушение", fan_only: "Вентилятор", off: "Выкл", on: "Вкл",
+      low: "Низкий", medium: "Средний", high: "Высокий", full: "Полный",
+      moist: "Чуть влажная", wet: "Влажная", wettest: "Сильно влажная",
+      daily: "Ежедневно", intensive: "Интенсивная", quick: "Быстрый", deep: "Глубокий",
+      adaptation: "Адаптивная", avoid: "Объезд", ignore: "Игнорировать",
+      control_relay: "Реле", decoupled: "Отвязана", up_decoupled: "Верх отвязан", down_decoupled: "Низ отвязан"
+    };
+    return map[String(v)] || String(v);
+  }
+
+  function closeHaDeviceModal() {
+    haModalId = null;
+    if ($("haDeviceModal")) $("haDeviceModal").style.display = "none";
+  }
+
+  function openHaDeviceModal(entityId) {
+    haModalId = entityId;
+    haModalRoomsSel = new Set();
+    renderHaDeviceModal();
+    if ($("haDeviceModal")) $("haDeviceModal").style.display = "flex";
+  }
+
+  function renderHaDeviceModal() {
+    const e = haEntities.find((x) => x.entity_id === haModalId);
+    if (!e) { closeHaDeviceModal(); return; }
+    const meta = haEntityMeta(e);
+    const on = HA_ON.includes(e.state);
+    const unavail = e.state === "unavailable" || e.state === "unknown";
+
+    if ($("haModalTitle")) $("haModalTitle").textContent = meta.displayName;
+    if ($("haModalSub")) $("haModalSub").textContent = `${e.entity_id}${e.area ? " · " + e.area : ""}`;
+    if ($("haModalState")) {
+      $("haModalState").textContent = haStateText(e);
+      $("haModalState").className = "d-pill";
+    }
+    if ($("haModalIcon")) {
+      $("haModalIcon").innerHTML = "";
+      $("haModalIcon").appendChild(makeSvg(meta.icon, 22));
+    }
+    if ($("btnHaModalPower")) {
+      const pbtn = $("btnHaModalPower");
+      pbtn.disabled = unavail;
+      pbtn.textContent = on ? "Выключить" : "Включить";
+      pbtn.onclick = () => haToggle(e, pbtn);
+    }
+
+    const body = $("haModalBody");
+    if (!body) return;
+    body.innerHTML = "";
+
+    if (unavail) {
+      const warn = document.createElement("div");
+      warn.className = "status-banner warn";
+      warn.textContent = "Устройство сейчас не в сети в Home Assistant (управление недоступно до восстановления связи).";
+      body.appendChild(warn);
+    }
+
+    const rel = haRelatedEntities(e);
+    const metaSensors = rel.filter((x) => x.domain === "sensor");
+
+    // Telemetry chips inside modal
+    const stats = [];
+    if ((e.domain === "water_heater" || e.domain === "climate") && e.current_temperature != null) {
+      stats.push(`Текущая: ${e.current_temperature}°C`);
+    }
+    if ((e.domain === "water_heater" || e.domain === "climate") && e.temperature != null) {
+      stats.push(`Цель: ${e.temperature}°C`);
+    }
+    if (e.domain === "vacuum" && e.battery_level != null) stats.push(`Заряд: ${e.battery_level}%`);
+    if (e.domain === "vacuum" && e.status) stats.push(e.status);
+    metaSensors.forEach((s) => {
+      if (s.state && s.state !== "unavailable" && s.state !== "unknown") {
+        const sn = (s.name || "").replace(/^Данюша\s+/i, "");
+        stats.push(`${sn}: ${haTranslateVal(s.state)}${s.unit ? " " + s.unit : ""}`);
+      }
+    });
+    if (stats.length) {
+      const sw = document.createElement("div");
+      sw.className = "ha-modal-stats";
+      stats.forEach((txt) => {
+        const chip = document.createElement("span");
+        chip.className = "ha-modal-stat";
+        chip.textContent = txt;
+        sw.appendChild(chip);
+      });
+      body.appendChild(sw);
+    }
+    const errSens = metaSensors.find((s) => s.entity_id.endsWith("_error") && s.description);
+    if (errSens) {
+      const eb = document.createElement("div");
+      eb.className = "status-banner warn";
+      eb.textContent = errSens.description;
+      body.appendChild(eb);
+    }
+
+    // Domain primary controls
+    if (e.domain === "water_heater" || e.domain === "climate") {
+      if (e.temperature != null) {
+        const sec = document.createElement("div");
+        sec.className = "ha-modal-sec";
+        const mn = e.min_temp != null ? e.min_temp : (e.domain === "climate" ? 16 : 30);
+        const mx = e.max_temp != null ? e.max_temp : (e.domain === "climate" ? 30 : 100);
+        const head = document.createElement("div");
+        head.className = "ha-modal-slider-head";
+        head.innerHTML = `<span>Целевая температура</span><b>${e.temperature}°C</b>`;
+        const rng = document.createElement("input");
+        rng.type = "range"; rng.min = String(mn); rng.max = String(mx);
+        rng.step = e.domain === "climate" ? "1" : "5";
+        rng.value = String(e.temperature);
+        rng.disabled = unavail;
+        rng.addEventListener("input", () => { head.querySelector("b").textContent = `${rng.value}°C`; });
+        rng.addEventListener("change", () => haCall(e.domain, "set_temperature", e.entity_id, null, { temperature: parseInt(rng.value, 10) }));
+        sec.append(head, rng);
+        if (e.domain === "water_heater") {
+          const presets = [40, 70, 80, 90, 100].filter((t) => t >= mn && t <= mx);
+          const row = document.createElement("div");
+          row.className = "chips";
+          presets.forEach((t) => {
+            const pb = document.createElement("button");
+            pb.type = "button";
+            pb.className = "seg" + (Number(e.temperature) === t ? " active" : "");
+            pb.textContent = `${t}°C`;
+            pb.disabled = unavail;
+            pb.addEventListener("click", () => haCall("water_heater", "set_temperature", e.entity_id, pb, { temperature: t }));
+            row.appendChild(pb);
+          });
+          sec.appendChild(row);
+        }
+        body.appendChild(sec);
+      }
+      const modes = e.domain === "climate" ? (e.hvac_modes || []) : (e.operation_list || []).filter((m) => m !== "on" && m !== "off");
+      if (modes.length) {
+        const sec = document.createElement("div");
+        sec.className = "ha-modal-sec";
+        sec.innerHTML = `<div class="ha-modal-sec-title">${e.domain === "climate" ? "Режим работы" : "Режим чая"}</div>`;
+        const row = document.createElement("div");
+        row.className = "chips";
+        const curMode = e.domain === "climate" ? e.state : e.operation_mode;
+        modes.forEach((m) => {
+          const mb = document.createElement("button");
+          mb.type = "button";
+          mb.className = "seg" + (curMode === m ? " active" : "");
+          mb.textContent = haTranslateVal(m);
+          mb.disabled = unavail;
+          mb.addEventListener("click", () => haCall(
+            e.domain,
+            e.domain === "climate" ? "set_hvac_mode" : "set_operation_mode",
+            e.entity_id,
+            mb,
+            e.domain === "climate" ? { hvac_mode: m } : { operation_mode: m }
+          ));
+          row.appendChild(mb);
+        });
+        sec.appendChild(row);
+        body.appendChild(sec);
+      }
+      if (e.domain === "climate" && Array.isArray(e.fan_modes) && e.fan_modes.length) {
+        const sec = document.createElement("div");
+        sec.className = "ha-modal-sec";
+        sec.innerHTML = `<div class="ha-modal-sec-title">Скорость вентилятора</div>`;
+        const row = document.createElement("div");
+        row.className = "chips";
+        e.fan_modes.forEach((fm) => {
+          const fb = document.createElement("button");
+          fb.type = "button";
+          fb.className = "seg" + (e.fan_mode === fm ? " active" : "");
+          fb.textContent = haTranslateVal(fm);
+          fb.disabled = unavail;
+          fb.addEventListener("click", () => haCall("climate", "set_fan_mode", e.entity_id, fb, { fan_mode: fm }));
+          row.appendChild(fb);
+        });
+        sec.appendChild(row);
+        body.appendChild(sec);
+      }
+    } else if (e.domain === "vacuum") {
+      const sec = document.createElement("div");
+      sec.className = "ha-modal-sec";
+      sec.innerHTML = `<div class="ha-modal-sec-title">Управление пылесосом</div>`;
+      const row = document.createElement("div");
+      row.className = "btn-row";
+      row.style.marginTop = "0";
+      [
+        ["start", "▶ Старт"],
+        ["pause", "⏸ Пауза"],
+        ["stop", "⏹ Стоп"],
+        ["return_to_base", "⌂ На базу"],
+        ["locate", "📍 Найти"]
+      ].forEach(([svc, lbl]) => {
+        const ab = document.createElement("button");
+        ab.type = "button";
+        ab.className = "btn btn-sm";
+        ab.textContent = lbl;
+        ab.addEventListener("click", () => haCall("vacuum", svc, e.entity_id, ab));
+        row.appendChild(ab);
+      });
+      sec.appendChild(row);
+      body.appendChild(sec);
+
+      if (Array.isArray(e.rooms) && e.rooms.length) {
+        const rsec = document.createElement("div");
+        rsec.className = "ha-modal-sec";
+        rsec.innerHTML = `<div class="ha-modal-sec-title">Уборка по комнатам</div>`;
+        const rg = document.createElement("div");
+        rg.className = "ha-room-grid";
+        e.rooms.forEach((rm) => {
+          const rb = document.createElement("button");
+          rb.type = "button";
+          rb.className = "ha-room-chip" + (haModalRoomsSel.has(rm.id) ? " active" : "");
+          rb.textContent = rm.name;
+          rb.addEventListener("click", () => {
+            if (haModalRoomsSel.has(rm.id)) haModalRoomsSel.delete(rm.id);
+            else haModalRoomsSel.add(rm.id);
+            rb.classList.toggle("active", haModalRoomsSel.has(rm.id));
+          });
+          rg.appendChild(rb);
+        });
+        const goBtn = document.createElement("button");
+        goBtn.type = "button";
+        goBtn.className = "btn btn-sm btn-accent";
+        goBtn.textContent = "Убрать выбранные комнаты";
+        goBtn.addEventListener("click", () => {
+          if (!haModalRoomsSel.size) { showToast("Выберите хотя бы одну комнату", true); return; }
+          haCall("dreame_vacuum", "vacuum_clean_segment", e.entity_id, goBtn, { segments: [...haModalRoomsSel], repeats: 1 })
+            .then(() => showToast("Запущена уборка выбранных комнат"));
+        });
+        rsec.append(rg, goBtn);
+        body.appendChild(rsec);
+      }
+    }
+
+    // Related numbers, selects, switches, buttons (filter out per-room spam into collapsible if vacuum)
+    const isRoomChild = (x) => /_room_\d+_/.test(x.entity_id);
+    const childMain = rel.filter((x) => x.domain !== "sensor" && !isRoomChild(x));
+    const numbers = childMain.filter((x) => x.domain === "number");
+    const selects = childMain.filter((x) => x.domain === "select");
+    const switches = childMain.filter((x) => x.domain === "switch");
+    const buttons = childMain.filter((x) => x.domain === "button");
+
+    numbers.forEach((num) => {
+      const sec = document.createElement("div");
+      sec.className = "ha-modal-sec";
+      const lbl = (num.name || num.entity_id).replace(/^(Чайник|Мультиварка|Кондиционер|Данюша|Выключатель)\s+/i, "");
+      const mn = num.min != null ? num.min : 0;
+      const mx = num.max != null ? num.max : 100;
+      const sp = num.step != null && num.step > 0 ? num.step : 1;
+      const valNum = parseFloat(num.state);
+      const curVal = Number.isFinite(valNum) ? valNum : mn;
+      const dis = num.state === "unavailable" || num.state === "unknown";
+      const head = document.createElement("div");
+      head.className = "ha-modal-slider-head";
+      head.innerHTML = `<span>${lbl}</span><b>${dis ? "Не в сети" : curVal + (num.unit ? " " + num.unit : "")}</b>`;
+      const rng = document.createElement("input");
+      rng.type = "range"; rng.min = String(mn); rng.max = String(mx); rng.step = String(sp);
+      rng.value = String(curVal); rng.disabled = dis;
+      rng.addEventListener("input", () => { head.querySelector("b").textContent = `${rng.value}${num.unit ? " " + num.unit : ""}`; });
+      rng.addEventListener("change", () => haCall("number", "set_value", num.entity_id, null, { value: parseFloat(rng.value) }));
+      sec.append(head, rng);
+      body.appendChild(sec);
+    });
+
+    if (selects.length) {
+      const sec = document.createElement("div");
+      sec.className = "ha-modal-sec";
+      sec.innerHTML = `<div class="ha-modal-sec-title">Режимы и параметры</div>`;
+      selects.forEach((sel) => {
+        const lbl = (sel.name || sel.entity_id).replace(/^(Чайник|Мультиварка|Кондиционер|Данюша|Выключатель)\s+/i, "");
+        const opts = Array.isArray(sel.options) ? sel.options : [];
+        const dis = sel.state === "unavailable" || sel.state === "unknown" || !opts.length;
+        const wrap = document.createElement("div");
+        wrap.className = "form-row";
+        wrap.style.marginBottom = "4px";
+        const l = document.createElement("label");
+        l.textContent = lbl + (dis && sel.state ? ` (${haStateText(sel)})` : "");
+        wrap.appendChild(l);
+        if (opts.length > 0 && opts.length <= 5) {
+          const row = document.createElement("div");
+          row.className = "chips";
+          opts.forEach((o) => {
+            const ob = document.createElement("button");
+            ob.type = "button";
+            ob.className = "seg" + (sel.state === o ? " active" : "");
+            ob.textContent = haTranslateVal(o);
+            ob.disabled = dis;
+            ob.addEventListener("click", () => haCall("select", "select_option", sel.entity_id, ob, { option: o }));
+            row.appendChild(ob);
+          });
+          wrap.appendChild(row);
+        } else {
+          const s = document.createElement("select");
+          s.disabled = dis;
+          if (!opts.length) {
+            const optEl = document.createElement("option");
+            optEl.textContent = haStateText(sel);
+            s.appendChild(optEl);
+          } else {
+            opts.forEach((o) => {
+              const optEl = document.createElement("option");
+              optEl.value = o;
+              optEl.textContent = haTranslateVal(o);
+              if (sel.state === o) optEl.selected = true;
+              s.appendChild(optEl);
+            });
+            s.addEventListener("change", () => haCall("select", "select_option", sel.entity_id, null, { option: s.value }));
+          }
+          wrap.appendChild(s);
+        }
+        sec.appendChild(wrap);
+      });
+      body.appendChild(sec);
+    }
+
+    if (switches.length) {
+      const sec = document.createElement("div");
+      sec.className = "ha-modal-sec";
+      sec.innerHTML = `<div class="ha-modal-sec-title">Переключатели</div>`;
+      switches.forEach((sw) => {
+        const lbl = (sw.name || sw.entity_id).replace(/^(Чайник|Мультиварка|Кондиционер|Данюша|Выключатель)\s+/i, "");
+        const dis = sw.state === "unavailable" || sw.state === "unknown";
+        const row = document.createElement("div");
+        row.className = "ha-modal-toggle-row";
+        const sp = document.createElement("span");
+        sp.textContent = lbl;
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = sw.state === "on";
+        chk.disabled = dis;
+        chk.addEventListener("change", () => haCall("switch", chk.checked ? "turn_on" : "turn_off", sw.entity_id));
+        row.append(sp, chk);
+        sec.appendChild(row);
+      });
+      body.appendChild(sec);
+    }
+
+    if (buttons.length) {
+      const sec = document.createElement("div");
+      sec.className = "ha-modal-sec";
+      sec.innerHTML = `<div class="ha-modal-sec-title">Сервисные команды</div>`;
+      const row = document.createElement("div");
+      row.className = "btn-row";
+      row.style.marginTop = "0";
+      buttons.forEach((bt) => {
+        const lbl = (bt.name || bt.entity_id).replace(/^Данюша\s+/i, "");
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn btn-sm";
+        b.disabled = bt.state === "unavailable";
+        b.textContent = lbl;
+        b.addEventListener("click", () => haCall("button", "press", bt.entity_id, b).then(() => showToast("Выполнено: " + lbl)));
+        row.appendChild(b);
+      });
+      sec.appendChild(row);
+      body.appendChild(sec);
+    }
   }
 
   function renderHome() {
     const areas = [...new Set(haEntities.map((e) => e.area).filter(Boolean))];
     if (haRoom && !areas.includes(haRoom)) haRoom = "";
     const inRoom = (e) => !haRoom || e.area === haRoom;
+    const q = haSearch.trim().toLowerCase();
+
+    const controls = haEntities.filter((e) => HA_ICONS[e.domain] && !/_room_\d+_/.test(e.entity_id || ""));
+    const activeCount = controls.filter((e) => HA_ON.includes(e.state)).length;
+    const lightsOn = controls.filter((e) => e.domain === "light" && HA_ON.includes(e.state)).length;
+    if ($("haSummaryPills")) {
+      $("haSummaryPills").innerHTML = "";
+      const k1 = document.createElement("span");
+      k1.className = "ha-kpi-pill" + (lightsOn > 0 ? " lit" : "");
+      k1.innerHTML = `Свет: <b>${lightsOn} вкл</b>`;
+      const k2 = document.createElement("span");
+      k2.className = "ha-kpi-pill";
+      k2.innerHTML = `Активно: <b>${activeCount}</b> из ${controls.length}`;
+      $("haSummaryPills").append(k1, k2);
+    }
 
     const rooms = $("haRooms");
     if (rooms) {
@@ -3480,66 +4353,280 @@
       ["", ...areas].forEach((a) => {
         const b = document.createElement("button");
         b.className = "seg" + (a === haRoom ? " active" : "");
-        b.textContent = a || "Все";
+        b.textContent = a || "Все комнаты";
         b.addEventListener("click", () => { haRoom = a; renderHome(); });
         rooms.appendChild(b);
       });
       rooms.hidden = !areas.length;
     }
 
+    const catsEl = $("haCategories");
+    if (catsEl) {
+      catsEl.innerHTML = "";
+      HA_CATS.forEach((c) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "seg" + (c.id === haCat ? " active" : "");
+        b.textContent = c.label;
+        b.addEventListener("click", () => { haCat = c.id; saveHaPrefs(); renderHome(); });
+        catsEl.appendChild(b);
+      });
+    }
+    if ($("btnHaOnlyOn")) {
+      $("btnHaOnlyOn").classList.toggle("active", haOnlyOn);
+      $("btnHaOnlyOn").setAttribute("aria-pressed", haOnlyOn ? "true" : "false");
+    }
+    if ($("btnHaHideUnavail")) {
+      $("btnHaHideUnavail").classList.toggle("active", haHideUnavail);
+      $("btnHaHideUnavail").setAttribute("aria-pressed", haHideUnavail ? "true" : "false");
+    }
+
+    // 1. Telemetry / Climate hero cards at top
+    const sens = $("haSensors");
+    if (sens) {
+      sens.innerHTML = "";
+      const sensors = haEntities.filter((e) => (e.domain === "sensor" || e.domain === "binary_sensor") && !e.meta_only && inRoom(e));
+      sensors.forEach((e) => {
+        const dc = (e.device_class || "").toLowerCase();
+        const isPress = dc === "pressure" || dc === "atmospheric_pressure" || /davlenie|pressure/.test(e.entity_id);
+        let kind = "temperature";
+        let icon = HA_ICONS.temperature;
+        if (dc === "humidity") { kind = "humidity"; icon = HA_ICONS.humidity; }
+        else if (isPress) { kind = "pressure"; icon = HA_ICONS.pressure; }
+        else if (e.domain === "binary_sensor") { kind = "alert"; icon = HA_ICONS.alert; }
+
+        let numText = `${e.state}`;
+        let unitText = e.unit || "";
+        if (e.domain === "sensor" && /^-?\d+(\.\d+)?$/.test(String(e.state))) {
+          const num = parseFloat(e.state);
+          numText = `${Number.isInteger(num) ? num : num.toFixed(1)}`;
+        }
+        if (e.domain === "binary_sensor") {
+          const on = e.state === "on";
+          numText = dc === "motion" ? (on ? "Движение" : "Тихо") : (on ? "Открыто" : "Закрыто");
+          unitText = "";
+        }
+        const c = document.createElement("div");
+        c.className = `sensor kind-${kind}`;
+        const ico = document.createElement("span");
+        ico.className = "s-ico";
+        ico.appendChild(makeSvg(icon, 20));
+        const body = document.createElement("div");
+        body.className = "s-body";
+        const n = document.createElement("span");
+        n.className = "s-name";
+        n.textContent = (e.name || e.entity_id)
+          .replace(/^Датчик климата\s+/i, "")
+          .replace(/\s*\(мм рт\. ст\.\)$/i, "");
+        const v = document.createElement("span");
+        v.className = "s-val";
+        const snum = document.createElement("span");
+        snum.className = "s-num";
+        snum.textContent = numText;
+        v.appendChild(snum);
+        if (unitText) {
+          const sunit = document.createElement("span");
+          sunit.className = "s-unit";
+          sunit.textContent = unitText;
+          v.appendChild(sunit);
+        }
+        body.append(n, v);
+        const histSeries = haHistory[e.entity_id];
+        const sparkColor = kind === "humidity" ? "#38bdf8" : (kind === "pressure" ? "#c084fc" : "#fbbf24");
+        const spark = makeHaSparkline(histSeries, sparkColor);
+        if (spark) body.appendChild(spark);
+        c.append(ico, body);
+        sens.appendChild(c);
+      });
+    }
+
+    // 2. Scenarios / Scripts
     const scenes = haEntities.filter((e) => e.domain === "scene" || e.domain === "script");
     if ($("haScenesCard")) $("haScenesCard").hidden = !scenes.length;
+    if ($("haScenesCount")) $("haScenesCount").textContent = String(scenes.length);
     const sc = $("haScenes");
     if (sc) {
       sc.innerHTML = "";
       scenes.forEach((e) => {
+        const nm = e.name || e.entity_id;
+        const low = nm.toLowerCase();
+        const isOff = /выкл|ноч|уход|off/.test(low);
+        const isOn = /вкл|свет|ярк|утро|on/.test(low) && !isOff;
         const b = document.createElement("button");
-        b.className = "seg";
-        b.textContent = e.name || e.entity_id;
-        b.addEventListener("click", () => haCall(e.domain, "turn_on", e.entity_id).then(() => showToast("Сценарий: " + (e.name || e.entity_id))));
+        b.type = "button";
+        b.className = "ha-scene-btn" + (isOn ? " tone-warm" : isOff ? " tone-dim" : "");
+        const ico = document.createElement("span");
+        ico.className = "ha-scene-ico";
+        ico.appendChild(makeSvg(isOn ? HA_ICONS.sceneOn : isOff ? HA_ICONS.sceneOff : HA_ICONS.play, 19));
+        const meta = document.createElement("span");
+        meta.className = "ha-scene-meta";
+        const t = document.createElement("span");
+        t.className = "ha-scene-name";
+        t.textContent = nm;
+        const sub = document.createElement("span");
+        sub.className = "ha-scene-sub";
+        sub.textContent = e.domain === "scene" ? "Сцена" : "Сценарий HA";
+        meta.append(t, sub);
+        b.append(ico, meta);
+        b.addEventListener("click", () => {
+          haCall(e.domain, "turn_on", e.entity_id, b).then(() => showToast("Выполнено: " + nm));
+        });
         sc.appendChild(b);
       });
+    }
+
+    // 3. Devices split into Favorites, Primary, and Collapsible Secondary
+    const enriched = controls
+      .filter((e) => inRoom(e))
+      .map((e) => ({ e, meta: haEntityMeta(e) }))
+      .filter(({ e, meta }) => {
+        const unavail = e.state === "unavailable" || e.state === "unknown";
+        if (haHideUnavail && unavail && !q && !haFavs.has(e.entity_id)) return false;
+        if (haOnlyOn && !HA_ON.includes(e.state)) return false;
+        if (q) {
+          const hay = `${e.entity_id} ${e.name || ""} ${e.area || ""} ${meta.displayName}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        if (haCat !== "all" && haCat !== "main" && meta.cat !== haCat) return false;
+        return true;
+      });
+
+    enriched.sort((a, b) => {
+      const rank = (x) => {
+        if (haFavs.has(x.e.entity_id)) return 0;
+        if (x.e.domain === "light") return 1;
+        if (x.e.domain === "climate") return 2;
+        if (x.e.domain === "vacuum") return 3;
+        if (!x.meta.isSecondary) return 4;
+        return 5;
+      };
+      const ra = rank(a), rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      return a.meta.displayName.localeCompare(b.meta.displayName, "ru");
+    });
+
+    const favItems = enriched.filter(({ e }) => haFavs.has(e.entity_id));
+    const nonFav = enriched.filter(({ e }) => !haFavs.has(e.entity_id));
+    const primaryItems = (haCat === "all" || q)
+      ? nonFav
+      : nonFav.filter(({ meta }) => !meta.isSecondary);
+    const secondaryItems = (haCat === "all" || q)
+      ? []
+      : nonFav.filter(({ meta }) => meta.isSecondary);
+
+    const favWrap = $("haFavWrap");
+    const favGrid = $("haFavorites");
+    const relLen = (item) => haRelatedEntities(item.e).length;
+    if (favWrap && favGrid) {
+      favGrid.innerHTML = "";
+      favItems.forEach(({ e, meta }) => favGrid.appendChild(buildDeviceCard(e, meta, relLen({ e }))));
+      favWrap.hidden = !favItems.length;
+      if ($("haFavCount")) $("haFavCount").textContent = String(favItems.length);
     }
 
     const grid = $("haDevices");
     if (grid) {
       grid.innerHTML = "";
-      haEntities.filter((e) => HA_ICONS[e.domain] && inRoom(e)).forEach((e) => {
-        const on = HA_ON.includes(e.state);
-        const b = document.createElement("button");
-        b.className = "device" + (on ? " on" : "");
-        b.setAttribute("aria-pressed", on ? "true" : "false");
-        b.innerHTML = `<svg class="ico" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${HA_ICONS[e.domain]}"/></svg>`;
-        const meta = document.createElement("span");
-        meta.style.cssText = "display:flex;flex-direction:column;gap:2px";
-        const n = document.createElement("span"); n.className = "d-name"; n.textContent = e.name || e.entity_id;
-        const st = document.createElement("span"); st.className = "d-state"; st.textContent = haStateText(e);
-        meta.append(n, st);
-        if (e.area && !haRoom) { const ar = document.createElement("span"); ar.className = "d-area"; ar.textContent = e.area; meta.append(ar); }
-        b.appendChild(meta);
-        if (e.state !== "unavailable") b.addEventListener("click", () => haToggle(e, b));
-        grid.appendChild(b);
-      });
-      if (!grid.children.length) grid.innerHTML = '<div class="hint">Нет управляемых устройств' + (haRoom ? " в этой комнате" : "") + ".</div>";
+      primaryItems.forEach(({ e, meta }) => grid.appendChild(buildDeviceCard(e, meta, relLen({ e }))));
+      if (!grid.children.length) {
+        const empty = document.createElement("div");
+        empty.className = "hint";
+        empty.textContent = q ? "Ничего не найдено по запросу." : "Нет устройств в выбранном фильтре.";
+        grid.appendChild(empty);
+      }
+      if ($("haPrimaryCount")) $("haPrimaryCount").textContent = String(primaryItems.length);
+      if ($("haPrimaryTitle")) {
+        const catObj = HA_CATS.find((c) => c.id === haCat);
+        $("haPrimaryTitle").textContent = haCat === "main" ? "Основные устройства" : (catObj ? catObj.label : "Устройства");
+      }
     }
 
-    const sens = $("haSensors");
-    if (sens) {
-      sens.innerHTML = "";
-      haEntities.filter((e) => (e.domain === "sensor" || e.domain === "binary_sensor") && inRoom(e)).forEach((e) => {
-        let val = `${e.state}${e.unit ? " " + e.unit : ""}`;
-        if (e.domain === "binary_sensor") {
-          const on = e.state === "on";
-          val = e.device_class === "motion" ? (on ? "Движение" : "Тихо") : (on ? "Открыто" : "Закрыто");
-        }
-        const c = document.createElement("div");
-        c.className = "sensor";
-        const n = document.createElement("span"); n.className = "s-name"; n.textContent = e.name || e.entity_id;
-        const v = document.createElement("span"); v.className = "s-val"; v.textContent = val;
-        c.append(n, v);
-        sens.appendChild(c);
+    const secWrap = $("haSecondaryWrap");
+    const secGrid = $("haSecondaryDevices");
+    if (secWrap && secGrid) {
+      secGrid.innerHTML = "";
+      secondaryItems.forEach(({ e, meta }) => secGrid.appendChild(buildDeviceCard(e, meta, 0)));
+      secWrap.hidden = !secondaryItems.length;
+      if ($("haSecondaryCount")) $("haSecondaryCount").textContent = String(secondaryItems.length);
+    }
+
+    // 4. Dynamic Alice Voice Hints from live entities
+    const vh = $("haVoiceHints");
+    if (vh) {
+      vh.innerHTML = "";
+      const prompts = [];
+      const firstLight = controls.find((e) => e.domain === "light");
+      const secondLight = controls.filter((e) => e.domain === "light")[1];
+      if (firstLight) {
+        const nm = haEntityMeta(firstLight).displayName.toLowerCase();
+        prompts.push(HA_ON.includes(firstLight.state) ? `Алиса выключи ${nm}` : `Алиса включи ${nm}`);
+      }
+      if (secondLight) {
+        const nm = haEntityMeta(secondLight).displayName.toLowerCase();
+        prompts.push(HA_ON.includes(secondLight.state) ? `Алиса выключи ${nm}` : `Алиса включи ${nm}`);
+      }
+      const wh = controls.find((e) => e.domain === "water_heater");
+      if (wh) {
+        const nm = haEntityMeta(wh).displayName.toLowerCase();
+        prompts.push(HA_ON.includes(wh.state) ? `Алиса выключи ${nm}` : `Алиса включи ${nm}`);
+      }
+      if (scenes[0]) prompts.push(`Алиса ${(scenes[0].name || "").toLowerCase()}`);
+      if (haEntities.some((e) => e.domain === "sensor" && e.device_class === "temperature")) {
+        prompts.push("Алиса какая температура и влажность дома?");
+      }
+      prompts.forEach((phrase) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "ha-voice-chip";
+        b.textContent = `«${phrase}»`;
+        b.addEventListener("click", async () => {
+          try {
+            await api("/api/assistant/text", "POST", { text: phrase.replace(/^Алиса\s+/i, "") });
+            showToast("Отправлено Алисе: " + phrase);
+            setTimeout(() => loadHome(true), 1200);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+        vh.appendChild(b);
       });
     }
+  }
+
+  if ($("btnHaRefresh")) $("btnHaRefresh").addEventListener("click", () => loadHome(false));
+  if ($("haSearch")) {
+    $("haSearch").addEventListener("input", () => {
+      haSearch = $("haSearch").value;
+      if ($("btnHaSearchClear")) $("btnHaSearchClear").hidden = !haSearch;
+      renderHome();
+    });
+  }
+  if ($("btnHaSearchClear")) {
+    $("btnHaSearchClear").addEventListener("click", () => {
+      haSearch = "";
+      if ($("haSearch")) $("haSearch").value = "";
+      $("btnHaSearchClear").hidden = true;
+      renderHome();
+    });
+  }
+  if ($("btnHaOnlyOn")) {
+    $("btnHaOnlyOn").addEventListener("click", () => {
+      haOnlyOn = !haOnlyOn;
+      saveHaPrefs();
+      renderHome();
+    });
+  }
+  if ($("btnHaHideUnavail")) {
+    $("btnHaHideUnavail").addEventListener("click", () => {
+      haHideUnavail = !haHideUnavail;
+      saveHaPrefs();
+      renderHome();
+    });
+  }
+  if (!haTimer) {
+    haTimer = setInterval(() => {
+      if (document.body.classList.contains("tab-home") && !document.hidden) loadHome(true);
+    }, 15000);
   }
 
   if ($("btnHaSave")) {
@@ -3551,6 +4638,12 @@
       if (token) patch.homeAssistant.token = token;
       const r = await pushPartialConfig(patch, "Home Assistant сохранён");
       if (r) { $("haToken").value = ""; loadHome(); }
+    });
+  }
+  if ($("btnHaModalClose")) $("btnHaModalClose").addEventListener("click", closeHaDeviceModal);
+  if ($("haDeviceModal")) {
+    $("haDeviceModal").addEventListener("click", (ev) => {
+      if (ev.target === $("haDeviceModal")) closeHaDeviceModal();
     });
   }
   if ($("btnHaReconfig")) $("btnHaReconfig").addEventListener("click", () => haSetup(true));

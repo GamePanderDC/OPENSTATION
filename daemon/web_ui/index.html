@@ -71,10 +71,11 @@
       <header class="appbar">
         <h1 class="page-title" id="pageTitle">Музыка</h1>
         <div class="badges">
-          <span class="badge hide-mobile" id="badgeVol">Громкость: --%</span>
+          <span class="badge" id="badgeVol">Громкость: --%</span>
           <button class="btn btn-sm btn-danger" id="btnQuickMute">Микрофон: ВКЛ</button>
-          <button class="btn btn-sm hide-mobile" id="btnQuickBt" title="Режим Bluetooth (A2DP колонка для телефона)">ᛒ Bluetooth: ВЫКЛ</button>
-          <button class="btn btn-sm btn-accent hide-mobile" id="btnQuickAlice">Алиса: Спит</button>
+          <button class="btn btn-sm" id="btnQuickBt" title="Режим Bluetooth (A2DP колонка для телефона)">ᛒ BT: ВЫКЛ</button>
+          <button class="btn btn-sm btn-accent" id="btnQuickAlice">Алиса: Спит</button>
+          <button class="btn btn-sm" id="btnQuickNight" title="Ночной режим (тихая Алиса и приглушённый LED)">🌙 Ночь: Выкл</button>
           <button class="btn btn-sm hide-mobile" id="btnQuickMusic">🌊 Моя волна</button>
           <button class="btn btn-sm btn-ota" id="badgeOtaUpdate" style="display:none;">⬇ Обновление</button>
           <button class="btn btn-sm btn-accent hide-mobile" id="btnOpenWizard">✨ Мастер</button>
@@ -461,6 +462,16 @@
             </div>
 
             <div class="form-row">
+              <label>Защита от ложных срабатываний («<span class="js-ast-name">Алиса</span>») <span id="lblWakeGuard" class="muted" style="font-weight:400;"></span></label>
+              <div class="seg-group" id="astWakeGuard">
+                <button class="seg" type="button" data-guard="soft">Мягкая</button>
+                <button class="seg active" type="button" data-guard="balanced">Баланс</button>
+                <button class="seg" type="button" data-guard="strict">Строгая (от ТВ)</button>
+              </div>
+              <div class="hint">Снижает случайные отклики на обычную речь и видео, сохраняя отклик на «Алису».</div>
+            </div>
+
+            <div class="form-row">
               <label>Местоположение и часовой пояс (для погоды и будильников)</label>
               <div class="input-send-row">
                 <input type="text" id="locCity" placeholder="Автоопределение по IP..." />
@@ -611,8 +622,8 @@
                     <label>Защита от эха (Echo Guard)</label>
                     <input type="checkbox" id="astEchoGuard" checked />
                   </div>
-                  <div class="form-row toggle-row">
-                    <label>Поиск Google (платный тариф)</label>
+                  <div class="form-row toggle-row" title="Платная опция Gemini API; для бесплатного поиска у Алисы уже включён встроенный web_search">
+                    <label>Поиск Google (платный тариф · встроенный поиск Алисы бесплатный)</label>
                     <input type="checkbox" id="astSearch" />
                   </div>
                 </div>
@@ -936,19 +947,85 @@
           </div>
         </div>
         <div id="haMain" hidden>
-          <div class="row-between" style="margin-bottom:12px;">
-            <div class="chips" id="haRooms"></div>
-            <span class="conn-pill" id="haStatus">Home Assistant</span>
+          <div class="ha-header-bar">
+            <div class="ha-header-left">
+              <div class="ha-summary-pills" id="haSummaryPills"></div>
+              <div class="chips" id="haRooms"></div>
+            </div>
+            <div class="ha-header-actions">
+              <span class="conn-pill" id="haStatus">Home Assistant</span>
+              <button class="icon-btn" id="btnHaRefresh" type="button" title="Обновить состояния" aria-label="Обновить состояния">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              </button>
+              <button class="btn btn-sm" id="btnHaReconfig" type="button" title="Настройки подключения">⚙ Подключение</button>
+            </div>
           </div>
-          <div class="card" id="haScenesCard" style="margin-bottom:14px;">
-            <h2>Сценарии</h2>
-            <div class="chips" id="haScenes"></div>
+
+          <div class="sensor-grid ha-telemetry" id="haSensors"></div>
+
+          <div class="card ha-scenes-card" id="haScenesCard">
+            <div class="ha-section-head">
+              <div class="ha-section-title">
+                <h2>Сценарии и быстрые действия</h2>
+                <span class="ha-count-badge" id="haScenesCount">0</span>
+              </div>
+              <span class="hint">Запуск в одно касание</span>
+            </div>
+            <div class="ha-scenes-grid" id="haScenes"></div>
           </div>
-          <div class="device-grid" id="haDevices"></div>
-          <div class="sensor-grid" id="haSensors"></div>
-          <p class="hint" id="haVoiceHint" style="margin-top:12px;">Устройства синхронизируются с Home Assistant. Можно сказать: «Алиса, выключи свет в гостиной».</p>
-          <div class="btn-row">
-            <button class="btn btn-sm" id="btnHaReconfig" type="button">Изменить подключение</button>
+
+          <div class="ha-toolbar">
+            <div class="ha-search-wrap">
+              <svg class="ha-search-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="text" id="haSearch" placeholder="Поиск устройств, комнат или entity_id…" autocomplete="off" />
+              <button class="ha-search-clear" id="btnHaSearchClear" type="button" hidden aria-label="Очистить поиск">×</button>
+            </div>
+            <div class="seg-group ha-cat-group" id="haCategories"></div>
+            <div class="ha-filter-toggles">
+              <button class="ha-chip-toggle" id="btnHaOnlyOn" type="button" aria-pressed="false">Только вкл</button>
+              <button class="ha-chip-toggle active" id="btnHaHideUnavail" type="button" aria-pressed="true">Скрыть офлайн</button>
+            </div>
+          </div>
+
+          <div class="ha-section" id="haFavWrap" hidden>
+            <div class="ha-section-head">
+              <div class="ha-section-title">
+                <h3>Избранное</h3>
+                <span class="ha-count-badge" id="haFavCount">0</span>
+              </div>
+            </div>
+            <div class="device-grid" id="haFavorites"></div>
+          </div>
+
+          <div class="ha-section" id="haPrimaryWrap">
+            <div class="ha-section-head">
+              <div class="ha-section-title">
+                <h3 id="haPrimaryTitle">Устройства</h3>
+                <span class="ha-count-badge" id="haPrimaryCount">0</span>
+              </div>
+            </div>
+            <div class="device-grid" id="haDevices"></div>
+          </div>
+
+          <details class="adv-details ha-secondary-details" id="haSecondaryWrap" hidden>
+            <summary>
+              <span id="haSecondaryTitle">Сервис и доп. настройки устройств</span>
+              <span class="ha-count-badge" id="haSecondaryCount">0</span>
+            </summary>
+            <div class="adv-details-body">
+              <div class="device-grid ha-device-grid-compact" id="haSecondaryDevices"></div>
+            </div>
+          </details>
+
+          <div class="card ha-voice-card" id="haVoiceCard">
+            <div class="ha-section-head">
+              <div class="ha-section-title">
+                <h3>Голосовые команды для Алисы</h3>
+              </div>
+              <span class="hint">Нажмите на фразу, чтобы выполнить</span>
+            </div>
+            <div class="chips" id="haVoiceHints"></div>
+            <p class="hint" id="haVoiceHint" style="margin:8px 0 0;">Устройства синхронизируются с Home Assistant. Можно говорить слитно: «Алиса включи свет».</p>
           </div>
         </div>
       </section>
@@ -1050,6 +1127,9 @@
                 <button class="btn btn-accent" id="btnSaveAll">Применить и сохранить</button>
                 <button class="btn btn-sm" id="btnSmartOpenWizard" type="button">✨ Мастер настройки</button>
                 <button class="btn btn-sm" id="btnStartupShow" type="button">🎇 Стартовое шоу</button>
+                <button class="btn btn-sm" id="btnExportConfig" type="button" title="Скачать резервную копию config.json">💾 Экспорт</button>
+                <button class="btn btn-sm" id="btnImportConfig" type="button" title="Восстановить настройки из JSON">📥 Импорт</button>
+                <input type="file" id="configImportFile" accept=".json,application/json" hidden />
                 <button class="btn btn-sm btn-danger" id="btnRebootStation" type="button">⏻ Перезагрузить</button>
               </div>
               <details class="adv-details" id="nightModeDetails">
@@ -1702,6 +1782,28 @@
           <button class="btn btn-accent" id="pinLoginBtn" type="button" style="width:100%;">Войти</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <div class="wizard-backdrop" id="haDeviceModal" style="display:none; z-index:9950;">
+    <div class="wizard-modal ha-modal" role="dialog" aria-modal="true" aria-labelledby="haModalTitle">
+      <div class="wizard-header">
+        <div class="wiz-title-group">
+          <span class="d-ico-wrap ha-modal-ico" id="haModalIcon"></span>
+          <div>
+            <div class="wiz-title-row">
+              <h2 id="haModalTitle">Устройство</h2>
+              <span class="d-pill" id="haModalState">--</span>
+            </div>
+            <div class="sub" id="haModalSub">Home Assistant</div>
+          </div>
+        </div>
+        <div class="wizard-header-actions">
+          <button class="btn btn-sm btn-accent" id="btnHaModalPower" type="button">Включить</button>
+          <button class="btn btn-sm" id="btnHaModalClose" type="button" title="Закрыть">✕</button>
+        </div>
+      </div>
+      <div class="ha-modal-body" id="haModalBody"></div>
     </div>
   </div>
 

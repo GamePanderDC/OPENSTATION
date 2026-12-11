@@ -51,6 +51,8 @@ struct MiscPaths {
     std::string sys_usb = "/sys/bus/usb/devices";
     std::string sys_net = "/sys/class/net";
     std::string sys_bluetooth = "/sys/class/bluetooth";
+    std::string sys_rfkill = "/sys/class/rfkill";
+    std::string dev_bt_uart = "/dev/ttyS1";
     std::string misc_block_by_name = "/dev/block/platform/ffe07000.emmc/by-name/misc";
     std::string misc_block_fallback = "/dev/block/misc";
     std::string backup_path = "/data/local/openstation/misc_backup.img";
@@ -545,6 +547,35 @@ inline bool is_bt_hci_present(const MiscPaths& paths) {
     return found;
 }
 
+inline bool is_uart_bt_present(const MiscPaths& paths) {
+    if (!detail::path_exists_plain(paths.dev_bt_uart)) return false;
+    DIR* d = ::opendir(paths.sys_rfkill.c_str());
+    if (!d) return false;
+    struct dirent* ent = nullptr;
+    bool found = false;
+    while ((ent = ::readdir(d)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string kind;
+        if (detail::read_small_text(paths.sys_rfkill + "/" + ent->d_name + "/type", kind, 64)) {
+            if (detail::trim_ascii(kind) == "bluetooth") {
+                found = true;
+                break;
+            }
+        }
+    }
+    ::closedir(d);
+    return found;
+}
+
+inline bool is_bt_present(const MiscPaths& paths, WirelessChip chip, bool dt_matches) {
+    if (is_bt_hci_present(paths)) return true;
+    // Realtek/Unisoc 00053 boards drive UART Bluetooth (/dev/ttyS1 + rfkill) in userspace HAL without /sys/class/bluetooth/hci0.
+    if (dt_matches && (chip == WirelessChip::Realtek || chip == WirelessChip::Unisoc)) {
+        return is_uart_bt_present(paths);
+    }
+    return false;
+}
+
 inline bool dt_id_matches_target(MiscTarget target, const std::string& dt_id) {
     if (dt_id.empty() || target == MiscTarget::None) return true;
     const bool is_00053_dt =
@@ -585,16 +616,16 @@ inline std::string identify_misc_revision_from_bytes(const uint8_t* data, size_t
 inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{}, bool allow_power_up = false) {
     MiscRepairReport report;
     report.wifi_ok = detail::path_exists_plain(paths.sys_net + "/wlan0");
-    report.bt_ok = is_bt_hci_present(paths);
     report.current_dt_id = read_current_dt_id(paths);
     report.current_revision = revision_for_dt_id(report.current_dt_id);
 
-    const bool probe_bus = allow_power_up && (!report.wifi_ok || !report.bt_ok);
+    const bool probe_bus = allow_power_up && (!report.wifi_ok || !is_bt_hci_present(paths));
     report.chip = detect_wireless_chip(paths, probe_bus);
     report.target = target_for_chip(report.chip);
     report.target_dt_id = target_dt_id(report.target);
     report.recommended_revision = revision_id_for_target(report.target);
     report.dt_matches = dt_id_matches_target(report.target, report.current_dt_id);
+    report.bt_ok = is_bt_present(paths, report.chip, report.dt_matches);
     report.block_device = resolve_misc_block_device(paths);
 
     report.current_misc_revision = "unknown";
@@ -788,8 +819,8 @@ inline MiscRepairReport flash_verified_misc_target(
     report.current_dt_id = read_current_dt_id(paths);
     report.current_revision = revision_for_dt_id(report.current_dt_id);
     report.wifi_ok = detail::path_exists_plain(paths.sys_net + "/wlan0");
-    report.bt_ok = is_bt_hci_present(paths);
     report.dt_matches = dt_id_matches_target(explicit_target, report.current_dt_id);
+    report.bt_ok = is_bt_present(paths, report.chip, report.dt_matches);
     report.needs_repair = (!report.wifi_ok || !report.bt_ok || !report.dt_matches);
 
     detail::write_verified_misc_image_internal(
@@ -820,8 +851,8 @@ inline MiscRepairReport auto_repair_misc_if_needed(
     report.current_dt_id = read_current_dt_id(paths);
     report.current_revision = revision_for_dt_id(report.current_dt_id);
     report.wifi_ok = detail::path_exists_plain(paths.sys_net + "/wlan0");
-    report.bt_ok = is_bt_hci_present(paths);
     report.dt_matches = dt_id_matches_target(report.target, report.current_dt_id);
+    report.bt_ok = is_bt_present(paths, report.chip, report.dt_matches);
     report.needs_repair = (!report.wifi_ok || !report.bt_ok || !report.dt_matches);
 
     if (report.chip == WirelessChip::Unknown || report.target == MiscTarget::None) {
