@@ -3,13 +3,13 @@
   "device": "yandexstation_2",
   "version": "1.6.32",
   "autonomous": true,
-  "changelog": "Плеер Spotify, Realtek UART BT, защита от ложных срабатываний Алисы, ночной EQ/LED, PIN-авторизация и 24ч графики HA.",
-  "buildTimeUtc": "2026-12-12T07:25:00Z",
+  "changelog": "Плеер Spotify, Realtek UART BT, защита от ложных срабатываний Алисы, ночной EQ/LED, PIN-авторизация, комнаты и 24ч графики HA.",
+  "buildTimeUtc": "2026-12-12T07:47:00Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 3923896,
-      "sha256": "58abc1a7e1258c8fd3f4ef90eefef5c121d37a1592a26f69155222e7f5d5351e",
+      "size": 3929024,
+      "sha256": "40f3aa818836e72deffd588be328134ad967358ab7670b6b278c8f123070366a",
       "url": "https://raw.githubusercontent.com/GamePanderDC/OPENSTATION/main/firmware/openstationd"
     },
     "bootlogod": {

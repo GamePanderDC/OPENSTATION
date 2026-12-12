@@ -1943,6 +1943,46 @@ int main(int argc, char** argv) {
     std::mutex ha_cache_mu;
     json::Value ha_entities_cache = json::Value::make_arr();
     std::chrono::steady_clock::time_point ha_cache_tp{};
+    json::Value ha_area_cache = json::Value::make_obj();
+    std::chrono::steady_clock::time_point ha_area_cache_tp{};
+
+    auto fetch_ha_area_map = [&](const HomeAssistantConfig& ha) -> json::Value {
+        {
+            std::lock_guard<std::mutex> lk(ha_cache_mu);
+            auto age = std::chrono::steady_clock::now() - ha_area_cache_tp;
+            if (ha_area_cache_tp != std::chrono::steady_clock::time_point{} &&
+                age < std::chrono::seconds(60)) {
+                return ha_area_cache;
+            }
+        }
+        HttpClientRequest treq;
+        treq.method = "POST";
+        treq.url = ha.url + "/api/template";
+        treq.timeout_ms = 2000;
+        treq.max_redirects = 0;
+        treq.max_body_bytes = 512 * 1024;
+        treq.headers["Authorization"] = "Bearer " + ha.token;
+        treq.headers["Content-Type"] = "application/json";
+        treq.headers["Accept"] = "application/json";
+        json::Value tbody = json::Value::make_obj();
+        tbody["template"] = json::Value::make_str(
+            "{% set ns = namespace(items=[]) %}{% for s in states %}{% set a = area_name(s.entity_id) %}"
+            "{% if a %}{% set ns.items = ns.items + [(s.entity_id, a)] %}{% endif %}{% endfor %}"
+            "{{ dict(ns.items) | tojson }}");
+        treq.body = tbody.dump(-1);
+        HttpClientResponse tres = http_perform(treq);
+        if (tres.ok && tres.status_code >= 200 && tres.status_code < 300) {
+            json::Value parsed;
+            if (json::Parser::parse(tres.body, parsed) && parsed.is_obj()) {
+                std::lock_guard<std::mutex> lk(ha_cache_mu);
+                ha_area_cache = parsed;
+                ha_area_cache_tp = std::chrono::steady_clock::now();
+                return ha_area_cache;
+            }
+        }
+        std::lock_guard<std::mutex> lk(ha_cache_mu);
+        return ha_area_cache;
+    };
     std::mutex tz_wait_mu;
     std::condition_variable tz_wait_cv;
     std::atomic<bool> tz_refresh_req{true};
@@ -2001,6 +2041,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(ha_cache_mu);
             return ha_entities_cache;
         }
+        const Value ha_area_map = fetch_ha_area_map(ha);
         Value ents = Value::make_arr();
         for (const auto& st : states.arr_val) {
             const auto* eid = st.get("entity_id");
@@ -2030,7 +2071,11 @@ int main(int argc, char** argv) {
             e["name"] = Value::make_str(nm.empty() ? id : nm);
             e["state"] = Value::make_str(st.get("state") ? st.get("state")->as_str() : "");
             std::string area = attr_str("area");
-            e["area"] = Value::make_str(area.empty() ? attr_str("area_id") : area);
+            if (area.empty()) area = attr_str("area_id");
+            if (area.empty()) {
+                if (const auto* av = ha_area_map.get(id); av && av->is_str()) area = av->as_str();
+            }
+            e["area"] = Value::make_str(area);
             if (const auto* b = attrs->get("brightness"); domain == "light" && b && b->is_num()) {
                 e["brightness_pct"] = Value::make_int(std::lround(b->as_double(0.0) / 255.0 * 100.0));
             }
@@ -7685,6 +7730,7 @@ int main(int argc, char** argv) {
                 if (!json::Parser::parse(hres.body, states) || !states.is_arr()) {
                     return err_json("bad_response", hres.truncated ? "response too large" : "", 502);
                 }
+                const json::Value ha_area_map = fetch_ha_area_map(ha);
                 json::Value ents = json::Value::make_arr();
                 json::Value cache_ents = json::Value::make_arr();
                 for (const auto& st : states.arr_val) {
@@ -7723,7 +7769,11 @@ int main(int argc, char** argv) {
                     e["name"] = json::Value::make_str(name.empty() ? id : name);
                     e["state"] = json::Value::make_str(st.get("state") ? st.get("state")->as_str() : "");
                     std::string area = attr_str("area");
-                    e["area"] = json::Value::make_str(area.empty() ? attr_str("area_id") : area);
+                    if (area.empty()) area = attr_str("area_id");
+                    if (area.empty()) {
+                        if (const auto* av = ha_area_map.get(id); av && av->is_str()) area = av->as_str();
+                    }
+                    e["area"] = json::Value::make_str(area);
                     if (is_device_meta_sensor) e["meta_only"] = json::Value::make_bool(true);
                     if (domain == "light") {
                         if (const auto* b = attrs->get("brightness"); b && b->is_num()) {
