@@ -7827,6 +7827,9 @@ int main(int argc, char** argv) {
                          id == "sensor.daniusha_mop_pad_left" ||
                          id == "sensor.daniusha_detergent_left" ||
                          id == "sensor.daniusha_silver_ion_left" ||
+                         id == "sensor.daniusha_cleaning_progress" ||
+                         id == "sensor.daniusha_drying_progress" ||
+                         id == "sensor.daniusha_drying_left" ||
                          id == "sensor.daniusha_error" ||
                          id == "sensor.daniusha_state" ||
                          id == "sensor.daniusha_charging_status"));

@@ -42,7 +42,7 @@ public:
 
 private:
     void accept_loop();
-    void handle_client(int cfd);
+    void handle_client(int cfd, const std::string& ip);
     bool send_event(int fd, const std::string& type, const json::Value& data,
                     const uint8_t* payload = nullptr, size_t payload_len = 0);
     bool send_raw(int fd, const void* buf, size_t len);
@@ -55,9 +55,11 @@ private:
 
     int listen_fd_ = -1;
     int client_fd_ = -1;
+    std::vector<int> open_fds_;
     mutable std::mutex client_mu_;
 
     std::atomic<bool> running_{false};
+    std::atomic<int> active_workers_{0};
     std::atomic<bool> client_connected_{false};
     std::atomic<bool> streaming_active_{false};
     std::atomic<bool> remote_run_pipeline_{false};

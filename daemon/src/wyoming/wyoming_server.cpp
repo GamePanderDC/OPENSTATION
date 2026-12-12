@@ -76,10 +76,14 @@ void WyomingServer::stop() {
     }
     {
         std::lock_guard<std::mutex> lk(client_mu_);
-        // Only shut down: the accept thread still reads this fd and closes it on exit.
-        if (client_fd_ >= 0) shutdown(client_fd_, SHUT_RDWR);
+        for (int fd : open_fds_) {
+            if (fd >= 0) shutdown(fd, SHUT_RDWR);
+        }
     }
     if (accept_thread_.joinable()) accept_thread_.join();
+    for (int i = 0; i < 50 && active_workers_.load() > 0; ++i) {
+        usleep(10000);
+    }
 }
 
 void WyomingServer::update_config(const WyomingConfig& cfg) {
@@ -235,40 +239,50 @@ void WyomingServer::accept_loop() {
         }
         int nodelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        // Sends happen on the mic capture thread; a stalled peer must not block it forever.
         struct timeval stv {2, 0};
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 
-        char ip[INET_ADDRSTRLEN] = {0};
-        inet_ntop(AF_INET, &caddr.sin_addr, ip, sizeof(ip));
-        LOGI("Wyoming", "Home Assistant connected from %s", ip);
+        char ip_buf[INET_ADDRSTRLEN] = {0};
+        inet_ntop(AF_INET, &caddr.sin_addr, ip_buf, sizeof(ip_buf));
+        std::string ip_str(ip_buf);
 
         {
             std::lock_guard<std::mutex> lk(client_mu_);
-            if (client_fd_ >= 0) ::close(client_fd_);
-            client_fd_ = cfd;
-            peer_addr_ = ip;
-            audio_start_sent_ = false;
+            open_fds_.push_back(cfd);
         }
-        client_connected_.store(true);
-        handle_client(cfd);
-        client_connected_.store(false);
-        streaming_active_.store(false);
-        remote_run_pipeline_.store(false);
-        {
-            std::lock_guard<std::mutex> lk(client_mu_);
-            if (client_fd_ == cfd) {
-                ::close(cfd);
-                client_fd_ = -1;
+        active_workers_.fetch_add(1);
+        std::thread([this, cfd, ip_str]() {
+            handle_client(cfd, ip_str);
+            bool was_primary = false;
+            {
+                std::lock_guard<std::mutex> lk(client_mu_);
+                for (auto it = open_fds_.begin(); it != open_fds_.end(); ++it) {
+                    if (*it == cfd) {
+                        open_fds_.erase(it);
+                        break;
+                    }
+                }
+                if (client_fd_ == cfd) {
+                    was_primary = true;
+                    client_fd_ = -1;
+                    peer_addr_.clear();
+                    audio_start_sent_ = false;
+                }
             }
-            peer_addr_.clear();
-        }
-        if (state_cb_) state_cb_("idle");
-        LOGI("Wyoming", "Client disconnected (%s)", ip);
+            ::close(cfd);
+            if (was_primary) {
+                client_connected_.store(false);
+                streaming_active_.store(false);
+                remote_run_pipeline_.store(false);
+                if (state_cb_) state_cb_("idle");
+                LOGI("Wyoming", "Client disconnected (%s)", ip_str.c_str());
+            }
+            active_workers_.fetch_sub(1);
+        }).detach();
     }
 }
 
-void WyomingServer::handle_client(int cfd) {
+void WyomingServer::handle_client(int cfd, const std::string& ip) {
     auto read_exact = [&](uint8_t* dst, size_t n) -> bool {
         size_t got = 0;
         while (got < n && running_.load()) {
@@ -345,12 +359,24 @@ void WyomingServer::handle_client(int cfd) {
             std::lock_guard<std::mutex> lk(client_mu_);
             send_event(cfd, "info", info);
         } else if (type == "run-satellite") {
-            LOGI("Wyoming", "HA requested run-satellite");
+            LOGI("Wyoming", "Home Assistant run-satellite from %s", ip.c_str());
+            {
+                std::lock_guard<std::mutex> lk(client_mu_);
+                if (client_fd_ >= 0 && client_fd_ != cfd) {
+                    shutdown(client_fd_, SHUT_RDWR);
+                }
+                client_fd_ = cfd;
+                peer_addr_ = ip;
+                audio_start_sent_ = false;
+            }
+            client_connected_.store(true);
             remote_run_pipeline_.store(true);
         } else if (type == "pause-satellite") {
             LOGI("Wyoming", "HA requested pause-satellite");
-            remote_run_pipeline_.store(false);
-            stop_session();
+            if (client_fd_ == cfd) {
+                remote_run_pipeline_.store(false);
+                stop_session();
+            }
         } else if (type == "detection") {
             LOGI("Wyoming", "Wake word detected by Home Assistant!");
             {
