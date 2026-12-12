@@ -634,7 +634,7 @@ void AssistantManager::stop_session(const std::string& reason) {
     }
 }
 
-bool AssistantManager::send_text_prompt(const std::string& text) {
+bool AssistantManager::send_text_prompt(const std::string& text, bool speak_only) {
     std::string clean = trim_str(text);
     if (clean.empty()) return false;
 
@@ -678,7 +678,7 @@ bool AssistantManager::send_text_prompt(const std::string& text) {
         return true;
     }
 
-    return start_session_internal(TriggerSource::Text, clean, "text");
+    return start_session_internal(TriggerSource::Text, clean, speak_only ? "speak_only" : "text");
 }
 
 void AssistantManager::abort_active_session_locked() {
@@ -703,7 +703,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
                                               const std::string& wake_kw,
                                               uint64_t interrupted_session) {
     if (!running_.load()) return false;
-    const bool announcement = src == TriggerSource::Text && wake_kw == "update_announcement";
+    const bool announcement = src == TriggerSource::Text && (wake_kw == "update_announcement" || wake_kw == "speak_only");
 
     AssistantConfig c;
     {
@@ -2448,7 +2448,7 @@ void AssistantManager::session_worker(uint64_t sid,
                     quiet_speech = {};
                     reply_started = false;
                     fast_music_handled_this_turn = false;
-                    if (stop_after_turn || go_away_received || cfg_snap.follow_up_sec <= 0) {
+                    if (announcement || stop_after_turn || go_away_received || cfg_snap.follow_up_sec <= 0) {
                         LOGI("Assistant", "Session complete after turn (stop=%d, goAway=%d)",
                              stop_after_turn ? 1 : 0, go_away_received ? 1 : 0);
                         session_done = true;

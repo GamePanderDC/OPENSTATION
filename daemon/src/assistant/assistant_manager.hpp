@@ -74,7 +74,7 @@ public:
     void feed_remote_audio_16k(const int16_t* samples, size_t count);
     void end_remote_turn(bool failed = false);
     void stop_session(const std::string& reason = "stop");
-    bool send_text_prompt(const std::string& text);
+    bool send_text_prompt(const std::string& text, bool speak_only = false);
     bool announce_update(const std::string& text);
 
     bool is_active() const;

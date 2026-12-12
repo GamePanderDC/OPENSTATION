@@ -6680,7 +6680,8 @@ int main(int argc, char** argv) {
                 if (!json::Parser::parse(req.body, v) || !v.get("text") || !v.get("text")->is_str()) {
                     return HttpResponse::json("{\"error\":\"missing text\"}", 400);
                 }
-                bool ok = assistant.send_text_prompt(v.get("text")->as_str());
+                bool speak_only = v.get("speakOnly") && v.get("speakOnly")->as_bool(false);
+                bool ok = assistant.send_text_prompt(v.get("text")->as_str(), speak_only);
                 return HttpResponse::json(ok ? "{\"ok\":true}" : "{\"ok\":false}", ok ? 200 : 400);
             }
             if (req.method == "POST" && req.path == "/api/assistant/update_announcement") {
