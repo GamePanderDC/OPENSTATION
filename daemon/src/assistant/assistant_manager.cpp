@@ -634,7 +634,7 @@ void AssistantManager::stop_session(const std::string& reason) {
     }
 }
 
-bool AssistantManager::send_text_prompt(const std::string& text, bool speak_only) {
+bool AssistantManager::send_text_prompt(const std::string& text, bool speak_only, bool close_after_reply) {
     std::string clean = trim_str(text);
     if (clean.empty()) return false;
 
@@ -678,7 +678,7 @@ bool AssistantManager::send_text_prompt(const std::string& text, bool speak_only
         return true;
     }
 
-    return start_session_internal(TriggerSource::Text, clean, speak_only ? "speak_only" : "text");
+    return start_session_internal(TriggerSource::Text, clean, speak_only ? "speak_only" : (close_after_reply ? "one_turn" : "text"));
 }
 
 void AssistantManager::abort_active_session_locked() {
@@ -704,6 +704,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
                                               uint64_t interrupted_session) {
     if (!running_.load()) return false;
     const bool announcement = src == TriggerSource::Text && (wake_kw == "update_announcement" || wake_kw == "speak_only");
+    const bool close_after = announcement || (src == TriggerSource::Text && wake_kw == "one_turn");
 
     AssistantConfig c;
     {
@@ -742,7 +743,8 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     remote_samples_.store(0);
     remote_turn_.store(src == TriggerSource::Remote);
     remote_recording_.store(src == TriggerSource::Remote);
-    if (announcement) c.follow_up_sec = 0;
+    if (close_after) c.follow_up_sec = 0;
+    force_close_after_turn_.store(close_after);
 
     wake_word_.set_paused(true);
     session_abort_.store(false);
@@ -2448,7 +2450,7 @@ void AssistantManager::session_worker(uint64_t sid,
                     quiet_speech = {};
                     reply_started = false;
                     fast_music_handled_this_turn = false;
-                    if (announcement || stop_after_turn || go_away_received || cfg_snap.follow_up_sec <= 0) {
+                    if (force_close_after_turn_.load() || stop_after_turn || go_away_received || cfg_snap.follow_up_sec <= 0) {
                         LOGI("Assistant", "Session complete after turn (stop=%d, goAway=%d)",
                              stop_after_turn ? 1 : 0, go_away_received ? 1 : 0);
                         session_done = true;

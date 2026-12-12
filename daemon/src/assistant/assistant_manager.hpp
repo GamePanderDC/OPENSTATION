@@ -74,7 +74,7 @@ public:
     void feed_remote_audio_16k(const int16_t* samples, size_t count);
     void end_remote_turn(bool failed = false);
     void stop_session(const std::string& reason = "stop");
-    bool send_text_prompt(const std::string& text, bool speak_only = false);
+    bool send_text_prompt(const std::string& text, bool speak_only = false, bool close_after_reply = false);
     bool announce_update(const std::string& text);
 
     bool is_active() const;
@@ -156,6 +156,7 @@ private:
     std::thread session_thread_;
     std::atomic<uint64_t> session_seq_{0};
     std::atomic<bool> session_abort_{false};
+    std::atomic<bool> force_close_after_turn_{false};
 
     // Transcript & telemetry state
     std::mutex hist_mu_;

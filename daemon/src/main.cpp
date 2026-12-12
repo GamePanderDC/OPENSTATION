@@ -6143,6 +6143,23 @@ int main(int argc, char** argv) {
                 leds.trigger_task_icon(icon, r, g, b, dur);
                 return HttpResponse::json("{\"ok\":true}");
             }
+            if (req.method == "POST" && req.path == "/api/leds/banner") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj() ||
+                    !v.get("text") || !v.get("text")->is_str()) {
+                    return HttpResponse::json("{\"error\":\"missing text\"}", 400);
+                }
+                std::string text = v.get("text")->as_str();
+                if (text.empty() || text.size() > 160) {
+                    return HttpResponse::json("{\"error\":\"invalid text length\"}", 400);
+                }
+                int r = v.get("r") ? std::clamp(v.get("r")->as_int(0), 0, 255) : 0;
+                int g = v.get("g") ? std::clamp(v.get("g")->as_int(212), 0, 255) : 212;
+                int b = v.get("b") ? std::clamp(v.get("b")->as_int(255), 0, 255) : 255;
+                int dur = v.get("durationMs") ? std::clamp(v.get("durationMs")->as_int(4500), 1000, 30000) : 4500;
+                leds.trigger_screen_text(text, static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b), dur);
+                return HttpResponse::json("{\"ok\":true}");
+            }
             if (req.method == "POST" && req.path == "/api/bluetooth/toggle") {
                 toggle_bluetooth_mode();
                 json::Value resp = json::Value::make_obj();
@@ -6702,7 +6719,8 @@ int main(int argc, char** argv) {
                     return HttpResponse::json("{\"error\":\"missing text\"}", 400);
                 }
                 bool speak_only = v.get("speakOnly") && v.get("speakOnly")->as_bool(false);
-                bool ok = assistant.send_text_prompt(v.get("text")->as_str(), speak_only);
+                bool close_after = v.get("closeAfterReply") && v.get("closeAfterReply")->as_bool(false);
+                bool ok = assistant.send_text_prompt(v.get("text")->as_str(), speak_only, close_after);
                 return HttpResponse::json(ok ? "{\"ok\":true}" : "{\"ok\":false}", ok ? 200 : 400);
             }
             if (req.method == "POST" && req.path == "/api/assistant/update_announcement") {
