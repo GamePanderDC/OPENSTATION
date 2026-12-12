@@ -1919,6 +1919,17 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
 }
 .ha-modal-sec .ha-vac-map-img { max-height: 260px; }
 .ha-vac-map-empty { font-size: 0.84rem; color: var(--muted); padding: 24px 12px; text-align: center; }
+.ha-kpi-pill.ok { background: rgba(16, 185, 129, 0.16); border-color: rgba(52, 211, 153, 0.40); color: #a7f3d0; }
+.ha-kpi-pill.err { background: rgba(244, 63, 94, 0.18); border-color: rgba(251, 113, 133, 0.45); color: #fecdd3; }
+.ha-cons-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.ha-cons-item { display: flex; flex-direction: column; gap: 5px; }
+.ha-cons-head { display: flex; justify-content: space-between; font-size: 0.80rem; color: var(--muted); }
+.ha-cons-head b { color: var(--text); font-variant-numeric: tabular-nums; }
+.ha-cons-bar { height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.10); overflow: hidden; }
+.ha-cons-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #34d399); }
+.ha-cons-fill.warn { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+.ha-cons-fill.danger { background: linear-gradient(90deg, #ef4444, #fb7185); }
+.ha-auto-list { display: flex; flex-direction: column; gap: 4px; }
 
 .d-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .device .d-name {

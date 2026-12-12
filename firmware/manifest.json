@@ -4,12 +4,12 @@
   "version": "1.6.32",
   "autonomous": true,
   "changelog": "Плеер Spotify, Realtek UART BT, защита от ложных срабатываний Алисы, ночной EQ/LED, PIN-авторизация, комнаты и 24ч графики HA.",
-  "buildTimeUtc": "2026-12-12T13:39:53Z",
+  "buildTimeUtc": "2026-12-12T14:08:32Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 3948088,
-      "sha256": "5d94f46357c882a84db76205efb4c0c106392fa6f2756403c3f2b211ce940824",
+      "size": 3954000,
+      "sha256": "f3bd3d4a9da7e85688f53f3ba6f9f54a69234d3fa10384c1740ca9d012957014",
       "url": "https://raw.githubusercontent.com/GamePanderDC/OPENSTATION/main/firmware/openstationd"
     },
     "bootlogod": {

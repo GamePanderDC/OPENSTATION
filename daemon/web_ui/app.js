@@ -4059,7 +4059,9 @@
     }
     if (e.domain === "vacuum" && e.battery_level != null) stats.push(`Заряд: ${e.battery_level}%`);
     if (e.domain === "vacuum" && e.status) stats.push(e.status);
+    const consumableSens = metaSensors.filter((s) => /_left$/.test(s.entity_id));
     metaSensors.forEach((s) => {
+      if (/_left$/.test(s.entity_id)) return;
       if (s.state && s.state !== "unavailable" && s.state !== "unknown") {
         const sn = (s.name || "").replace(/^Данюша\s+/i, "");
         stats.push(`${sn}: ${haTranslateVal(s.state)}${s.unit ? " " + s.unit : ""}`);
@@ -4075,6 +4077,24 @@
         sw.appendChild(chip);
       });
       body.appendChild(sw);
+    }
+    if (e.domain === "vacuum" && consumableSens.length) {
+      const cSec = document.createElement("div");
+      cSec.className = "ha-modal-sec";
+      cSec.innerHTML = `<div class="ha-modal-sec-title">Расходники</div>`;
+      const cg = document.createElement("div");
+      cg.className = "ha-cons-grid";
+      consumableSens.forEach((s) => {
+        const pct = Math.max(0, Math.min(100, Math.round(parseFloat(s.state) || 0)));
+        const lbl = (s.name || s.entity_id).replace(/^Данюша\s+/i, "").replace(/\s+left$/i, "");
+        const item = document.createElement("div");
+        item.className = "ha-cons-item";
+        item.innerHTML = `<div class="ha-cons-head"><span>${lbl}</span><b>${pct}%</b></div>` +
+          `<div class="ha-cons-bar"><div class="ha-cons-fill ${pct <= 15 ? "danger" : pct <= 35 ? "warn" : ""}" style="width:${pct}%"></div></div>`;
+        cg.appendChild(item);
+      });
+      cSec.appendChild(cg);
+      body.appendChild(cSec);
     }
     const errSens = metaSensors.find((s) => s.entity_id.endsWith("_error") && s.description);
     if (errSens) {
@@ -4408,6 +4428,28 @@
       k2.className = "ha-kpi-pill";
       k2.innerHTML = `Активно: <b>${activeCount}</b> из ${controls.length}`;
       $("haSummaryPills").append(k1, k2);
+      const z2m = haEntities.find((e) => e.entity_id === "binary_sensor.zigbee2mqtt_bridge_connection_state");
+      if (z2m) {
+        const ok = z2m.state === "on";
+        const kz = document.createElement("span");
+        kz.className = "ha-kpi-pill " + (ok ? "ok" : "err");
+        kz.innerHTML = `Zigbee: <b>${ok ? "OK" : "Офлайн"}</b>`;
+        $("haSummaryPills").appendChild(kz);
+      }
+      const clBat = haEntities.find((e) => e.entity_id === "sensor.datchik_klimata_battery");
+      if (clBat && clBat.state && !isNaN(parseFloat(clBat.state))) {
+        const kb = document.createElement("span");
+        kb.className = "ha-kpi-pill";
+        kb.innerHTML = `Датчик: <b>${Math.round(parseFloat(clBat.state))}%</b>`;
+        $("haSummaryPills").appendChild(kb);
+      }
+      const socT = haEntities.find((e) => e.entity_id === "sensor.openstation_max_soc_temperature");
+      if (socT && socT.state && !isNaN(parseFloat(socT.state))) {
+        const ks = document.createElement("span");
+        ks.className = "ha-kpi-pill";
+        ks.innerHTML = `SoC: <b>${parseFloat(socT.state).toFixed(1)}°C</b>`;
+        $("haSummaryPills").appendChild(ks);
+      }
     }
 
     const rooms = $("haRooms");
@@ -4624,6 +4666,27 @@
       secondaryItems.forEach(({ e, meta }) => secGrid.appendChild(buildDeviceCard(e, meta, 0)));
       secWrap.hidden = !secondaryItems.length;
       if ($("haSecondaryCount")) $("haSecondaryCount").textContent = String(secondaryItems.length);
+    }
+
+    // 3.5 HA Automations toggle panel
+    const autos = haEntities.filter((e) => e.domain === "automation").sort((a, b) => (a.name || a.entity_id).localeCompare(b.name || b.entity_id, "ru"));
+    if ($("haAutomationsWrap") && $("haAutomationsList")) {
+      $("haAutomationsWrap").hidden = !autos.length;
+      if ($("haAutomationsCount")) $("haAutomationsCount").textContent = String(autos.filter((a) => a.state === "on").length) + "/" + autos.length;
+      const alBox = $("haAutomationsList");
+      alBox.innerHTML = "";
+      autos.forEach((a) => {
+        const row = document.createElement("div");
+        row.className = "ha-modal-toggle-row";
+        const sp = document.createElement("span");
+        sp.textContent = a.name || a.entity_id;
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = a.state === "on";
+        chk.addEventListener("change", () => haCall("automation", chk.checked ? "turn_on" : "turn_off", a.entity_id));
+        row.append(sp, chk);
+        alBox.appendChild(row);
+      });
     }
 
     // 4. Dynamic Alice Voice Hints from live entities

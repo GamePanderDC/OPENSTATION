@@ -7161,6 +7161,14 @@ int main(int argc, char** argv) {
                 int applied = 0;
                 if (const auto* p = v.get("percent"); p && p->is_num()) {
                     applied = set_android_volume_pct(p->as_int(volume_osd_pct.load()), true, &woo, &twe, &hp);
+                } else if (const auto* mx = v.get("maxPercent"); mx && mx->is_num()) {
+                    int lim = std::max(0, std::min(100, mx->as_int(100)));
+                    int cur = volume_osd_pct.load();
+                    applied = (cur > lim) ? set_android_volume_pct(lim, false, &woo, &twe, &hp) : step_android_volume_pct(0, false, &woo, &twe, &hp);
+                } else if (const auto* mn = v.get("minPercent"); mn && mn->is_num()) {
+                    int lim = std::max(0, std::min(100, mn->as_int(0)));
+                    int cur = volume_osd_pct.load();
+                    applied = (cur < lim) ? set_android_volume_pct(lim, false, &woo, &twe, &hp) : step_android_volume_pct(0, false, &woo, &twe, &hp);
                 } else if (const auto* d = v.get("delta"); d && d->is_num()) {
                     applied = step_android_volume_pct(d->as_int(0), true, &woo, &twe, &hp);
                 } else {
@@ -7692,14 +7700,14 @@ int main(int argc, char** argv) {
             if ((req.method == "GET" && req.path == "/api/ha/states") ||
                 (req.method == "POST" && req.path == "/api/ha/service")) {
                 static const char* kHaDomains[] = {"light", "switch", "fan", "cover", "climate", "water_heater", "vacuum",
-                                                   "media_player", "scene", "script", "sensor", "binary_sensor",
+                                                   "media_player", "scene", "script", "automation", "sensor", "binary_sensor",
                                                    "select", "number", "button", "dreame_vacuum"};
                 auto ha_domain_ok = [](const std::string& d) {
                     for (const char* x : kHaDomains) if (d == x) return true;
                     return false;
                 };
                 auto ha_web_extra = [](const std::string& d) {
-                    return d == "select" || d == "number" || d == "button" || d == "dreame_vacuum";
+                    return d == "select" || d == "number" || d == "button" || d == "dreame_vacuum" || d == "automation";
                 };
                 auto err_json = [](const std::string& code, const std::string& detail, int http_code) {
                     json::Value e = json::Value::make_obj();
@@ -7802,13 +7810,23 @@ int main(int argc, char** argv) {
                     std::string unit = attr_str("unit_of_measurement");
                     bool is_climate_sensor = (dc == "temperature" || dc == "humidity" ||
                                               dc == "pressure" || dc == "atmospheric_pressure" ||
-                                              unit == "мм рт. ст.");
+                                              unit == "мм рт. ст.") &&
+                                             id != "sensor.openstation_max_soc_temperature";
                     bool is_device_meta_sensor = (domain == "sensor" && !is_climate_sensor &&
                         (dc == "battery" ||
+                         id == "sensor.openstation_max_soc_temperature" ||
                          id == "sensor.daniusha_battery_level" ||
                          id == "sensor.daniusha_current_room" ||
                          id == "sensor.daniusha_cleaned_area" ||
                          id == "sensor.daniusha_cleaning_time" ||
+                         id == "sensor.daniusha_cleaning_count" ||
+                         id == "sensor.daniusha_total_cleaned_area" ||
+                         id == "sensor.daniusha_filter_left" ||
+                         id == "sensor.daniusha_main_brush_left" ||
+                         id == "sensor.daniusha_side_brush_left" ||
+                         id == "sensor.daniusha_mop_pad_left" ||
+                         id == "sensor.daniusha_detergent_left" ||
+                         id == "sensor.daniusha_silver_ion_left" ||
                          id == "sensor.daniusha_error" ||
                          id == "sensor.daniusha_state" ||
                          id == "sensor.daniusha_charging_status"));
