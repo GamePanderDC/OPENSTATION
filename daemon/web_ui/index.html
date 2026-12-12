@@ -180,6 +180,7 @@
                 <button class="btn btn-sm" id="btnWaveEnergetic">🔥 Бодрая</button>
                 <button class="btn btn-sm" id="btnWaveJoy">😊 Весёлая</button>
                 <button class="btn btn-sm" id="btnWaveCalm">🌙 Спокойная</button>
+                <button class="btn btn-sm" id="btnMusicSleep" title="Спокойная волна + ночной режим + автостоп через 30 мин">😴 Сон 30м</button>
                 <button class="btn btn-sm" id="btnWaveSad">🌧 Грустная</button>
                 <button class="btn btn-sm" id="btnMusicLikedList">♥ Лайки</button>
                 <button class="btn btn-sm" id="btnLaunchMusic" style="margin-left: auto;">Экран ТВ</button>
@@ -972,6 +973,28 @@
               <span class="hint">Запуск в одно касание</span>
             </div>
             <div class="ha-scenes-grid" id="haScenes"></div>
+          </div>
+
+          <div class="card ha-map-card" id="haVacMapCard" hidden>
+            <div class="ha-section-head">
+              <div class="ha-section-title">
+                <h2>Карта Данюши</h2>
+                <span class="ha-count-badge" id="haVacMapBadge">—</span>
+              </div>
+              <div class="ha-map-actions">
+                <div class="seg-group" id="haVacMapTabs">
+                  <button class="seg active" type="button" data-cam="camera.daniusha_map">Текущая</button>
+                  <button class="seg" type="button" data-cam="camera.daniusha_map_1">Карта 1</button>
+                </div>
+                <button class="btn btn-sm" id="btnHaVacMapRefresh" type="button" title="Обновить карту">↻</button>
+                <button class="btn btn-sm" id="btnHaVacMapModal" type="button">Управление</button>
+                <button class="btn btn-sm" id="btnHaVacMapToggle" type="button">Свернуть</button>
+              </div>
+            </div>
+            <div class="ha-vac-map-box" id="haVacMapBody">
+              <img class="ha-vac-map-img" id="haVacMapImg" alt="Карта Данюши" hidden />
+              <div class="ha-vac-map-empty" id="haVacMapStatus">Загрузка карты…</div>
+            </div>
           </div>
 
           <div class="ha-toolbar">

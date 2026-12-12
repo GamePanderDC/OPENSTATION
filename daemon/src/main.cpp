@@ -7298,6 +7298,18 @@ int main(int argc, char** argv) {
                 }
                 const auto* cmd = v.get("cmd");
                 std::string cmd_str = (cmd && cmd->is_str()) ? cmd->as_str() : "";
+                if ((cur_source == "spotify" || spotify_music.provider() == "spotify") && cmd_str == "play_query") {
+                    const auto* qv = v.get("query");
+                    std::string q = (qv && qv->is_str()) ? qv->as_str() : "";
+                    if (!q.empty()) {
+                        json::Value played_item;
+                        if (spotify_music.play_query(q, &played_item, "track")) {
+                            arm_volume_alsa_guard(600);
+                            send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE\"}");
+                            return HttpResponse::json("{\"ok\":true}");
+                        }
+                    }
+                }
                 if (cur_source == "spotify" && cmd_str == "music_action") {
                     const auto* act_val = v.get("action");
                     std::string act = (act_val && act_val->is_str()) ? act_val->as_str() : "";
@@ -7982,6 +7994,51 @@ int main(int argc, char** argv) {
                 out["ok"] = json::Value::make_bool(true);
                 out["series"] = std::move(series);
                 return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "GET" && req.path == "/api/ha/camera") {
+                std::string eid = url_decode_str(get_query_param(req.query, "entity_id"));
+                if (eid.empty()) eid = "camera.daniusha_map";
+                bool valid_id = eid.size() > 7 && eid.size() <= 128 && eid.rfind("camera.", 0) == 0;
+                for (char ch : eid) {
+                    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                                    ch == '_' || ch == '.';
+                    if (!ok) { valid_id = false; break; }
+                }
+                if (!valid_id) return HttpResponse::json("{\"ok\":false,\"error\":\"invalid entity_id\"}", 400);
+
+                HomeAssistantConfig ha;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    ha = cfg.home_assistant;
+                }
+                if (ha.url.empty() || ha.token.empty()) return HttpResponse::json("{\"ok\":false,\"error\":\"not_configured\"}", 200);
+                if (ha.url.rfind("http://", 0) != 0 && ha.url.rfind("https://", 0) != 0) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"bad_url\"}", 200);
+                }
+
+                HttpClientRequest hreq;
+                hreq.method = "GET";
+                hreq.timeout_ms = 6000;
+                hreq.max_redirects = 0;
+                hreq.max_body_bytes = 4 * 1024 * 1024;
+                hreq.headers["Authorization"] = "Bearer " + ha.token;
+                hreq.headers["Accept"] = "image/png,image/jpeg,*/*";
+                hreq.url = ha.url + "/api/camera_proxy/" + eid;
+
+                HttpClientResponse hres = http_perform(hreq);
+                if (!hres.ok || hres.status_code < 200 || hres.status_code >= 300 || hres.body.empty()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"camera_unavailable\"}", 502);
+                }
+                std::string mime = "image/png";
+                if (hres.body.size() >= 3 &&
+                    static_cast<uint8_t>(hres.body[0]) == 0xFF &&
+                    static_cast<uint8_t>(hres.body[1]) == 0xD8) {
+                    mime = "image/jpeg";
+                }
+                std::vector<uint8_t> data(hres.body.begin(), hres.body.end());
+                HttpResponse resp = HttpResponse::bytes(std::move(data), mime, 200);
+                resp.extra_headers.push_back({"Cache-Control", "no-store"});
+                return resp;
             }
             if (req.method == "POST" && req.path == "/api/apps/cache") {
                 json::Value v;

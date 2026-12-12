@@ -1627,6 +1627,16 @@
   ].forEach(([id, mood, label]) => {
     if ($(id)) $(id).addEventListener("click", () => sendMusicCmd({ cmd: "play_my_wave", mood, openUi: false }, `Запускаем волну: ${label}...`));
   });
+  if ($("btnMusicSleep")) {
+    $("btnMusicSleep").addEventListener("click", async () => {
+      try {
+        await api("/api/ha/service", "POST", { domain: "script", service: "son_pod_muzyku", data: {} });
+        showToast("😴 Сон под музыку: спокойная волна на 30 мин");
+      } catch {
+        await sendMusicCmd({ cmd: "play_my_wave", mood: "calm", openUi: false }, "😴 Спокойная волна (без таймера HA)");
+      }
+    });
+  }
   if ($("btnMusicPrev")) $("btnMusicPrev").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PREV" }));
   if ($("btnMusicPlayPause")) $("btnMusicPlayPause").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PLAY_PAUSE" }));
   if ($("btnMusicNext")) $("btnMusicNext").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "NEXT" }));
@@ -3558,6 +3568,12 @@
   let haModalRoomsSel = new Set();
   let haHistory = {};
   let haHistoryTs = 0;
+  let haVacMapCam = "camera.daniusha_map";
+  let haVacMapOpen = true;
+  const haCamCache = {};
+  try {
+    haVacMapOpen = localStorage.getItem("os_ha_map_open") !== "0";
+  } catch {}
   try {
     haCat = localStorage.getItem("os_ha_cat") || "main";
     if (!HA_CATS.some((c) => c.id === haCat)) haCat = "main";
@@ -3625,6 +3641,7 @@
       }
       renderHome();
       loadHaHistory(false);
+      if (haEntities.some((x) => x.domain === "vacuum")) loadHaCameraInto("haVacMapImg", "haVacMapStatus", haVacMapCam, false);
       if (haModalId) renderHaDeviceModal();
     } catch (e) {
       if ($("haStatus")) {
@@ -4147,6 +4164,52 @@
         body.appendChild(sec);
       }
     } else if (e.domain === "vacuum") {
+      const mSec = document.createElement("div");
+      mSec.className = "ha-modal-sec";
+      const mHead = document.createElement("div");
+      mHead.className = "row-between";
+      mHead.style.gap = "8px";
+      mHead.innerHTML = `<div class="ha-modal-sec-title">Карта квартиры</div>`;
+      const mCtrl = document.createElement("div");
+      mCtrl.className = "ha-map-actions";
+      const camSel = document.createElement("div");
+      camSel.className = "seg-group";
+      [["camera.daniusha_map", "Текущая"], ["camera.daniusha_map_1", "Карта 1"]].forEach(([cid, clbl]) => {
+        const cb = document.createElement("button");
+        cb.type = "button";
+        cb.className = "seg" + (haVacMapCam === cid ? " active" : "");
+        cb.textContent = clbl;
+        cb.addEventListener("click", () => {
+          haVacMapCam = cid;
+          camSel.querySelectorAll(".seg").forEach((x) => x.classList.toggle("active", x === cb));
+          document.querySelectorAll("#haVacMapTabs .seg").forEach((x) => x.classList.toggle("active", x.dataset.cam === cid));
+          loadHaCameraInto(mImg, mSt, haVacMapCam, true);
+          loadHaCameraInto("haVacMapImg", "haVacMapStatus", haVacMapCam, false);
+        });
+        camSel.appendChild(cb);
+      });
+      const mRef = document.createElement("button");
+      mRef.type = "button";
+      mRef.className = "btn btn-sm";
+      mRef.textContent = "↻";
+      mRef.title = "Обновить карту";
+      mCtrl.append(camSel, mRef);
+      mHead.appendChild(mCtrl);
+      const mBox = document.createElement("div");
+      mBox.className = "ha-vac-map-box";
+      const mImg = document.createElement("img");
+      mImg.className = "ha-vac-map-img";
+      mImg.alt = "Карта Данюши";
+      mImg.hidden = true;
+      const mSt = document.createElement("div");
+      mSt.className = "ha-vac-map-empty";
+      mSt.textContent = "Загрузка карты…";
+      mBox.append(mImg, mSt);
+      mRef.addEventListener("click", () => loadHaCameraInto(mImg, mSt, haVacMapCam, true));
+      mSec.append(mHead, mBox);
+      body.appendChild(mSec);
+      loadHaCameraInto(mImg, mSt, haVacMapCam, false);
+
       const sec = document.createElement("div");
       sec.className = "ha-modal-sec";
       sec.innerHTML = `<div class="ha-modal-sec-title">Управление пылесосом</div>`;
@@ -4475,6 +4538,19 @@
       });
     }
 
+    // 2.5 Danuisha live apartment map card
+    const vacEnt = haEntities.find((x) => x.domain === "vacuum");
+    if ($("haVacMapCard")) {
+      $("haVacMapCard").hidden = !vacEnt;
+      if (vacEnt) {
+        const bat = vacEnt.battery_level != null ? ` · ${vacEnt.battery_level}%` : "";
+        if ($("haVacMapBadge")) $("haVacMapBadge").textContent = `${haStateText(vacEnt)}${bat}`;
+        if ($("haVacMapBody")) $("haVacMapBody").hidden = !haVacMapOpen;
+        if ($("btnHaVacMapToggle")) $("btnHaVacMapToggle").textContent = haVacMapOpen ? "Свернуть" : "Развернуть";
+        document.querySelectorAll("#haVacMapTabs .seg").forEach((x) => x.classList.toggle("active", x.dataset.cam === haVacMapCam));
+      }
+    }
+
     // 3. Devices split into Favorites, Primary, and Collapsible Secondary
     const enriched = controls
       .filter((e) => inRoom(e))
@@ -4623,6 +4699,60 @@
       renderHome();
     });
   }
+
+  async function loadHaCameraInto(imgRef, stRef, eid, force = false) {
+    const img = typeof imgRef === "string" ? $(imgRef) : imgRef;
+    const st = typeof stRef === "string" ? $(stRef) : stRef;
+    if (!img || !st) return;
+    const cached = haCamCache[eid];
+    if (cached && cached.url) {
+      img.src = cached.url;
+      img.hidden = false;
+      st.hidden = true;
+      if (!force && Date.now() - cached.ts < 12000) return;
+    } else {
+      st.hidden = false;
+      st.textContent = "Загрузка карты…";
+    }
+    try {
+      const res = await fetch(`/api/ha/camera?entity_id=${encodeURIComponent(eid)}&t=${Date.now()}`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const ctype = res.headers.get("content-type") || "";
+      if (!ctype.startsWith("image/")) throw new Error("Не изображение");
+      const blob = await res.blob();
+      const nextUrl = URL.createObjectURL(blob);
+      const prev = haCamCache[eid]?.url;
+      haCamCache[eid] = { url: nextUrl, ts: Date.now(), err: false };
+      img.src = nextUrl;
+      img.hidden = false;
+      st.hidden = true;
+      if (prev && prev !== nextUrl) setTimeout(() => URL.revokeObjectURL(prev), 1500);
+    } catch {
+      if (!haCamCache[eid]?.url) {
+        img.hidden = true;
+        st.hidden = false;
+        st.textContent = "Карта временно недоступна";
+      }
+    }
+  }
+
+  document.querySelectorAll("#haVacMapTabs .seg").forEach((b) => b.addEventListener("click", () => {
+    haVacMapCam = b.dataset.cam || "camera.daniusha_map";
+    document.querySelectorAll("#haVacMapTabs .seg").forEach((x) => x.classList.toggle("active", x === b));
+    loadHaCameraInto("haVacMapImg", "haVacMapStatus", haVacMapCam, true);
+  }));
+  if ($("btnHaVacMapRefresh")) $("btnHaVacMapRefresh").addEventListener("click", () => loadHaCameraInto("haVacMapImg", "haVacMapStatus", haVacMapCam, true));
+  if ($("btnHaVacMapModal")) $("btnHaVacMapModal").addEventListener("click", () => {
+    const v = haEntities.find((x) => x.domain === "vacuum");
+    if (v) openHaDeviceModal(v.entity_id);
+  });
+  if ($("btnHaVacMapToggle")) $("btnHaVacMapToggle").addEventListener("click", () => {
+    haVacMapOpen = !haVacMapOpen;
+    try { localStorage.setItem("os_ha_map_open", haVacMapOpen ? "1" : "0"); } catch {}
+    if ($("haVacMapBody")) $("haVacMapBody").hidden = !haVacMapOpen;
+    $("btnHaVacMapToggle").textContent = haVacMapOpen ? "Свернуть" : "Развернуть";
+    if (haVacMapOpen) loadHaCameraInto("haVacMapImg", "haVacMapStatus", haVacMapCam, false);
+  });
   if (!haTimer) {
     haTimer = setInterval(() => {
       if (document.body.classList.contains("tab-home") && !document.hidden) loadHome(true);
