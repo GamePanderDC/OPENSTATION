@@ -1453,6 +1453,27 @@ int main(int argc, char** argv) {
     // Live native Yandex Music state pushed by StationAudioService (/api/music/state)
     std::mutex music_mu;
     MusicPlaybackState music_state;
+    {
+        std::ifstream ymf("/data/data/com.openstation.launcher/shared_prefs/ym_mod.xml");
+        if (ymf.is_open()) {
+            std::string xml((std::istreambuf_iterator<char>(ymf)), std::istreambuf_iterator<char>());
+            auto xml_str_tag = [&](const std::string& name) -> std::string {
+                std::string needle = "<string name=\"" + name + "\">";
+                size_t pos = xml.find(needle);
+                if (pos == std::string::npos) return {};
+                pos += needle.size();
+                size_t end = xml.find("</string>", pos);
+                return (end == std::string::npos) ? std::string() : xml.substr(pos, end - pos);
+            };
+            if (!xml_str_tag("oauth_token").empty()) {
+                music_state.has_auth = true;
+                std::string login = xml_str_tag("account_login");
+                if (login.empty()) login = xml_str_tag("account_name");
+                music_state.user_login = std::move(login);
+                music_state.has_plus = (xml.find("<boolean name=\"account_plus\" value=\"true\"") != std::string::npos);
+            }
+        }
+    }
     std::string last_announced_music_banner;
     std::atomic<bool> music_duck_active{false};
     auto set_music_duck = [&](bool duck) {
