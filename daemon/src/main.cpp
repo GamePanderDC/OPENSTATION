@@ -43,6 +43,7 @@
 #include <filesystem>
 #include <malloc.h>
 #include <mbedtls/sha256.h>
+#include <sys/file.h>
 #include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
@@ -1335,6 +1336,16 @@ int main(int argc, char** argv) {
             for (int fd = 3; fd < 1024; ++fd) ::close(fd);
             break;
         }
+    }
+
+    int instance_lock_fd = ::open("/data/local/openstation/.openstationd.lock", O_CREAT | O_RDWR, 0644);
+    if (instance_lock_fd >= 0) {
+        if (::flock(instance_lock_fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
+            fprintf(stderr, "openstationd: another instance is already running; exiting cleanly.\n");
+            ::close(instance_lock_fd);
+            return 0;
+        }
+        fcntl(instance_lock_fd, F_SETFD, FD_CLOEXEC);
     }
 
     tzset();
